@@ -63,8 +63,13 @@ void uploadPadded(VKBufferAbr& buffer, const T* data, size_t count, VkQueue queu
 	if (count == 0)
 		return;
 	const size_t byteSize = count * sizeof(T);
+	if (byteSize % 64 == 0) {
+		buffer.upload(static_cast<VkDeviceSize>(byteSize), const_cast<T*>(data), queue, fence);
+		return;
+	}
 	const size_t paddedSize = (byteSize + 63) / 64 * 64;
-	std::vector<unsigned char> upload(paddedSize, 0);
+	static thread_local std::vector<unsigned char> upload;
+	upload.assign(paddedSize, 0);
 	std::memcpy(upload.data(), data, byteSize);
 	buffer.upload(static_cast<VkDeviceSize>(paddedSize), upload.data(), queue, fence);
 }
@@ -111,11 +116,11 @@ void waitFence(VKFence& fence)
 	fence.reset();
 }
 
-std::vector<float> prepareDescriptors(int descriptorCount, const float* descriptors,
-	bool normalizeDescriptors)
+std::vector<float>& prepareDescriptors(int descriptorCount, const float* descriptors,
+	bool normalizeDescriptors, std::vector<float>& prepared)
 {
 	const size_t valueCount = static_cast<size_t>(descriptorCount) * VKSIFTDESCSIZE;
-	std::vector<float> prepared(valueCount);
+	prepared.resize(valueCount);
 	if (!normalizeDescriptors) {
 		std::copy(descriptors, descriptors + valueCount, prepared.begin());
 		return prepared;
@@ -161,9 +166,10 @@ public:
 		makeTransformRows(params.Twc1Rows, cache.Twc1_);
 		makeTransformRows(params.Twc2Rows, cache.Twc2_);
 
+		// paramsBuffer_ 现在是 host-visible UBO，upload 只是一次 memcpy；
+		// 后面的 vkQueueSubmit 会保证主机写入对设备可见
+		cache.paramsBuffer_->upload(sizeof(params), &params, cache.queue_);
 		VKFence fence;
-		cache.paramsBuffer_->upload(sizeof(params), &params, cache.queue_, fence.ptr());
-		waitFence(fence);
 		cache.matchBFImp_->run(cache.queue_, fence.ptr());
 		waitFence(fence);
 		return true;
@@ -288,7 +294,8 @@ void SIFTMatcherCacheVK::upload1(int kpSize, const float* Twc, const float* desc
 		return;
 	if (Pcs)
 		uploadPadded(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
-	std::vector<float> prepared = prepareDescriptors(kpSz1_, descriptors, normalizeDescriptors);
+	static thread_local std::vector<float> prepared;
+	prepareDescriptors(kpSz1_, descriptors, normalizeDescriptors, prepared);
 	VKFence fence;
 	uploadPadded(*descs1Buffer_, prepared.data(), prepared.size(), queue_, fence.ptr());
 	waitFence(fence);
@@ -305,7 +312,8 @@ void SIFTMatcherCacheVK::upload2(int kpSize, const float* Twc, const float* desc
 		return;
 	if (Pcs)
 		uploadPadded(*Pcs2Buffer_, Pcs, static_cast<size_t>(kpSz2_) * 3, queue_);
-	std::vector<float> prepared = prepareDescriptors(kpSz2_, descriptors, normalizeDescriptors);
+	static thread_local std::vector<float> prepared;
+	prepareDescriptors(kpSz2_, descriptors, normalizeDescriptors, prepared);
 	VKFence fence;
 	uploadPadded(*descs2Buffer_, prepared.data(), prepared.size(), queue_, fence.ptr());
 	waitFence(fence);

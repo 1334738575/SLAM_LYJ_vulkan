@@ -2,16 +2,24 @@ cmake_minimum_required(VERSION 3.20)
 project(Vulkan_LYJ)
 
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_BUILD_TYPE "Release")
-if(WIN32)
-    if(MSVC)
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Zi")
-        # set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /O2 /Ob2")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release")
+endif()
+
+# 借助 CMake 的 Release 预设（/O2 /Ob2）做优化；只有在明确需要单步调试 Release 时才关掉
+option(VULKAN_LYJ_DISABLE_OPTIMIZATION "Build with /Od /Ob0 (very slow, only for debugging)" OFF)
+# 逐阶段打印 ProjectorVK::project() 的耗时（每帧刷屏 + 强制刷新 stdout，默认关闭）
+option(VULKAN_LYJ_PROJECTOR_PROFILE "Print per-stage timings of ProjectorVK::project()" OFF)
+
+if(MSVC)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Zi")
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG")
+    add_link_options(/DEBUG) #生成调试信息（测试在visual studio中有效）
+    if(VULKAN_LYJ_DISABLE_OPTIMIZATION)
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Od /Ob0")
-        set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG")
-        add_link_options(/DEBUG) #生成调试信息（测试在visual studio中有效）
     endif()
-elseif(LINUX)
+elseif(UNIX)
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -g")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -g")
 endif()
@@ -160,7 +168,11 @@ target_include_directories(${PROJECT_NAME}
 # target_link_libraries(${PROJECT_NAME} ${VULKAN_LIBRARIES} glm::glm ${GLFW_LIBRARIES}  ${OpenCV_LIBS} )
 target_link_libraries(${PROJECT_NAME} PRIVATE ${VULKAN_LIBRARIES} ${GLFW_LIBRARIES})
 
-target_compile_definitions(${PROJECT_NAME} PRIVATE SLAM_LYJ_API_EXPORTS) # TODO
+# VULKAN_LYJ_EXPORTS: 头文件据此在“构建库”时用 dllexport、被其它工程包含时用 dllimport
+target_compile_definitions(${PROJECT_NAME} PRIVATE SLAM_LYJ_API_EXPORTS VULKAN_LYJ_EXPORTS)
+if(VULKAN_LYJ_PROJECTOR_PROFILE)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE VULKAN_LYJ_PROJECTOR_PROFILE)
+endif()
 
 #output
 if(DEFINED ${PROJECT_NAME}_LIBRARY_OUTPUT_PATH)

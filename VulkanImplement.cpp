@@ -2,6 +2,7 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 
 NSP_VULKAN_LYJ_BEGIN
@@ -43,10 +44,15 @@ VKImp::~VKImp()
 	// own a one-shot command buffer use runAndWait(), while persistent command
 	// buffers are released explicitly by their owning cache.
 }
-inline void VKImp::setCmds(std::vector<VKCommandAbr*> _cmds) { m_cmds = _cmds; }
+// 头文件里没有声明 inline，这里不能加，否则其它 TU 可能链接不到该符号
+void VKImp::setCmds(std::vector<VKCommandAbr*> _cmds) { m_cmds = std::move(_cmds); }
 void VKImp::run(VkQueue _queue, VkFence _fence, std::vector<VkSemaphore> _waitSemaphores, std::vector<VkSemaphore> _signalSemaphores,
 	const VkPipelineStageFlags* _waitStageMask)
 {
+	if (_queue == VK_NULL_HANDLE) {
+		std::cerr << "VKImp::run: queue is null" << std::endl;
+		return;
+	}
 	if (m_commandBuffer == VK_NULL_HANDLE) {
 		m_commandPool = GetLYJVKInstance()->getCommandPool(_queue);
 		VkCommandBufferAllocateInfo cmdBufferAllocateInfo{};
@@ -61,15 +67,19 @@ void VKImp::run(VkQueue _queue, VkFence _fence, std::vector<VkSemaphore> _waitSe
 		build();
 		m_needBuild = false;
 	}
+	// 等待信号量时必须给 pWaitDstStageMask 一个合法值，否则是非法用法
+	static const VkPipelineStageFlags defaultWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo submitInfo{};
 	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers = &m_commandBuffer;
-	submitInfo.pWaitDstStageMask = _waitStageMask;
-	submitInfo.waitSemaphoreCount = _waitSemaphores.size();
-	submitInfo.pWaitSemaphores = _waitSemaphores.data();
-	submitInfo.signalSemaphoreCount = _signalSemaphores.size();
-	submitInfo.pSignalSemaphores = _signalSemaphores.data();
+	submitInfo.waitSemaphoreCount = static_cast<uint32_t>(_waitSemaphores.size());
+	submitInfo.pWaitSemaphores = _waitSemaphores.empty() ? nullptr : _waitSemaphores.data();
+	submitInfo.pWaitDstStageMask = (submitInfo.waitSemaphoreCount > 0)
+		? (_waitStageMask != nullptr ? _waitStageMask : &defaultWaitStage)
+		: nullptr;
+	submitInfo.signalSemaphoreCount = static_cast<uint32_t>(_signalSemaphores.size());
+	submitInfo.pSignalSemaphores = _signalSemaphores.empty() ? nullptr : _signalSemaphores.data();
 	std::lock_guard<std::mutex> lock(queueSubmitMutex(_queue));
 	VK_CHECK_RESULT(vkQueueSubmit(_queue, 1, &submitInfo, _fence));
 }
@@ -129,9 +139,9 @@ VkResult VKImpPresent::present(VkQueue _queue,
 {
 	VkPresentInfoKHR presentInfo{};
 	presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-	presentInfo.waitSemaphoreCount = 1;
-	presentInfo.pWaitSemaphores = _waitSemaphores.data();
-	presentInfo.swapchainCount = 1;
+	presentInfo.waitSemaphoreCount = static_cast<uint32_t>(_waitSemaphores.size());
+	presentInfo.pWaitSemaphores = _waitSemaphores.empty() ? nullptr : _waitSemaphores.data();
+	presentInfo.swapchainCount = static_cast<uint32_t>(std::min(_swapChains.size(), _imageIndexs.size()));
 	presentInfo.pSwapchains = _swapChains.data();
 	presentInfo.pImageIndices = _imageIndexs.data();
 	return vkQueuePresentKHR(_queue, &presentInfo);

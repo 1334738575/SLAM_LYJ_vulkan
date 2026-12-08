@@ -20,7 +20,7 @@ VKCommandBufferBarrier::VKCommandBufferBarrier(
 {
 	m_type = CMDTYPE::BUFFERBARRIER;
 	m_bufferMemoryBarriers.resize(m_buffers.size());
-    for (int i = 0; i < m_buffers.size(); ++i) {
+    for (size_t i = 0; i < m_buffers.size(); ++i) {
         m_bufferMemoryBarriers[i] = VkBufferMemoryBarrier{};
         m_bufferMemoryBarriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         m_bufferMemoryBarriers[i].pNext = nullptr;
@@ -37,13 +37,15 @@ VKCommandBufferBarrier::~VKCommandBufferBarrier()
 {}
 void VKCommandBufferBarrier::record(VkCommandBuffer _cmdBuffer)
 {
+    if (m_bufferMemoryBarriers.empty())
+        return;
     vkCmdPipelineBarrier(
         _cmdBuffer, // 命令缓冲区
         m_srcStage, // 源管线阶段
         m_dstStage, // 目标管线阶段
         0, // 额外的选项
         0, nullptr, // 没有其他内存屏障
-        m_bufferMemoryBarriers.size(), &m_bufferMemoryBarriers[0], // 传入我们的缓冲区内存屏障
+        static_cast<uint32_t>(m_bufferMemoryBarriers.size()), m_bufferMemoryBarriers.data(), // 传入我们的缓冲区内存屏障
         0, nullptr // 没有其他屏障
     );
 
@@ -65,8 +67,11 @@ VKCommandImageBarrier::VKCommandImageBarrier(std::vector<VkImage> _images,
     m_srcStage(_srcStage), m_dstStage(_dstStage)
 {
 	m_type = CMDTYPE::BUFFERBARRIER;
-	m_imageMemoryBarriers.resize(m_images.size());
-	for (int i = 0; i < m_images.size(); ++i) {
+	// 图像与 subresource 数量必须一致，这里按较短的那个截断，避免越界读
+	const size_t barrierCount = std::min(m_images.size(), m_subresourceRanges.size());
+	assert(barrierCount == m_images.size() && barrierCount == m_subresourceRanges.size());
+	m_imageMemoryBarriers.resize(barrierCount);
+	for (size_t i = 0; i < barrierCount; ++i) {
 		m_imageMemoryBarriers[i] = VkImageMemoryBarrier{};
 		m_imageMemoryBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 		m_imageMemoryBarriers[i].pNext = nullptr;
@@ -76,7 +81,7 @@ VKCommandImageBarrier::VKCommandImageBarrier(std::vector<VkImage> _images,
 		m_imageMemoryBarriers[i].newLayout = m_dstLayout; // 目标图像布局
 		m_imageMemoryBarriers[i].srcQueueFamilyIndex = srcQueueFamilyIndex;
 		m_imageMemoryBarriers[i].dstQueueFamilyIndex = dstQueueFamilyIndex;
-		m_imageMemoryBarriers[i].image = _images[i]; // 目标图像
+		m_imageMemoryBarriers[i].image = m_images[i]; // 目标图像
         m_imageMemoryBarriers[i].subresourceRange = m_subresourceRanges[i]; // 图像方面
 	}
 }
@@ -84,6 +89,8 @@ VKCommandImageBarrier::~VKCommandImageBarrier()
 {}
 void VKCommandImageBarrier::record(VkCommandBuffer _cmdBuffer)
 {
+	if (m_imageMemoryBarriers.empty())
+		return;
 	vkCmdPipelineBarrier(
 		_cmdBuffer, // 命令缓冲区
 		m_srcStage, // 源管线阶段
@@ -91,7 +98,7 @@ void VKCommandImageBarrier::record(VkCommandBuffer _cmdBuffer)
 		0, // 额外的选项
 		0, nullptr, // 没有其他内存屏障
 		0, nullptr, // 没有其他缓冲区内存屏障
-		m_images.size(), &m_imageMemoryBarriers[0] // 传入我们的图像内存屏障
+		static_cast<uint32_t>(m_imageMemoryBarriers.size()), m_imageMemoryBarriers.data() // 传入我们的图像内存屏障
 	);
 }
 

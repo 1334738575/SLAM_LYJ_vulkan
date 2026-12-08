@@ -134,11 +134,14 @@ void VKBufferTrans::destroy(bool _bf, bool _mem)
 	if (m_buffer && _bf)
 	{
 		vkDestroyBuffer(m_device, m_buffer, nullptr);
+		m_buffer = VK_NULL_HANDLE;
 		m_size = 0;
+		m_bufferInfo = VkDescriptorBufferInfo{};
 	}
 	if (m_memory && _mem)
 	{
 		vkFreeMemory(m_device, m_memory, nullptr);
+		m_memory = VK_NULL_HANDLE;
 		m_capacity = 0;
 	}
 }
@@ -289,13 +292,95 @@ void VKBufferDevice::destroy(bool _bf, bool _mem)
 	if (m_buffer && _bf)
 	{
 		vkDestroyBuffer(m_device, m_buffer, nullptr);
-		// m_size = 0;
+		m_buffer = VK_NULL_HANDLE;
+		m_bufferInfo = VkDescriptorBufferInfo{};
 	}
 	if (m_memory && _mem)
 	{
 		vkFreeMemory(m_device, m_memory, nullptr);
+		m_memory = VK_NULL_HANDLE;
 		m_capacity = 0;
 	}
+}
+
+VKBufferHost::VKBufferHost()
+{
+	// 每次 upload 只做一次 memcpy；HOST_COHERENT 省掉 flush，读取时再做 invalidate
+	m_memoryPropertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+VKBufferHost::~VKBufferHost()
+{
+}
+void* VKBufferHost::hostPtr(bool _bWrite)
+{
+	if (m_buffer == VK_NULL_HANDLE || m_memory == VK_NULL_HANDLE)
+		return nullptr;
+	if (m_hostMapped == nullptr) {
+		if (vkMapMemory(m_device, m_memory, 0, VK_WHOLE_SIZE, 0, &m_hostMapped) != VK_SUCCESS) {
+			m_hostMapped = nullptr;
+			return nullptr;
+		}
+	}
+	if (!_bWrite && !(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		invalidate(VK_WHOLE_SIZE, 0);
+	return m_hostMapped;
+}
+void VKBufferHost::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
+{
+	if (_data == nullptr || _size == 0)
+		return;
+	resize(_size);
+	void* dst = hostPtr(true);
+	if (dst == nullptr)
+		return;
+	memcpy(dst, _data, static_cast<size_t>(_size));
+	if (!(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		flush(_size, 0);
+	// 调用方传了 fence 说明他要等“数据已可用”，这里提交一个空 batch 来 signal，
+	// 保持与 VKBufferDevice::upload(…, queue, fence) 相同的语义；
+	// 不传 fence 时就完全不产生任何 GPU 提交。
+	// 走 VKImp 而不是直接 vkQueueSubmit：同一队列的提交需要外部同步，VKImp 内部有队列锁。
+	if (_fence != VK_NULL_HANDLE && _queue != VK_NULL_HANDLE) {
+		VKImp submitImp(0);
+		submitImp.run(_queue, _fence);
+		submitImp.destroy();
+	}
+}
+void VKBufferHost::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
+{
+	if (_data == nullptr || _size == 0)
+		return;
+	const void* src = hostPtr(false);
+	if (src == nullptr)
+		return;
+	memcpy(_data, src, static_cast<size_t>(_size));
+}
+void* VKBufferHost::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
+{
+	resize(_size);
+	return hostPtr(false);
+}
+void VKBufferHost::resetData(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
+{
+	if (_size == 0 || m_size == 0)
+		return;
+	void* dst = hostPtr(true);
+	if (dst == nullptr)
+		return;
+	memset(dst, 0, static_cast<size_t>(std::min(_size, m_size)));
+	if (!(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		flush(_size, 0);
+}
+void VKBufferHost::releaseBufferCopy()
+{
+}
+void VKBufferHost::destroy(bool _bf, bool _mem)
+{
+	if (m_hostMapped != nullptr && m_memory != VK_NULL_HANDLE) {
+		vkUnmapMemory(m_device, m_memory);
+	}
+	m_hostMapped = nullptr;
+	VKBufferDevice::destroy(_bf, _mem);
 }
 
 VKBufferCompute::VKBufferCompute()
@@ -310,7 +395,6 @@ VKBufferCompute::~VKBufferCompute()
 VKBufferUniform::VKBufferUniform()
 {
 	m_bufferUsageFlags = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-	m_memoryPropertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	m_type = BUFFERTYPE::UNIFORM;
 }
 VKBufferUniform::~VKBufferUniform()
@@ -319,7 +403,7 @@ VKBufferUniform::~VKBufferUniform()
 
 VKBufferVertex::VKBufferVertex()
 {
-	m_bufferUsageFlags = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	m_bufferUsageFlags = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 	m_type = BUFFERTYPE::VERTEX;
 }
 VKBufferVertex::~VKBufferVertex()
@@ -328,7 +412,7 @@ VKBufferVertex::~VKBufferVertex()
 
 VKBufferIndex::VKBufferIndex()
 {
-	m_bufferUsageFlags = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	m_bufferUsageFlags = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 	m_type = BUFFERTYPE::INDEX;
 }
 VKBufferIndex::~VKBufferIndex()
@@ -362,11 +446,8 @@ void VKBufferImage::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFe
 		m_bufferCopy.reset(new VKBufferTrans());
 	m_bufferCopy->upload(_size, _data);
 
-	LYJ_VK::VKCommandImageBarrier cmdImageBarrier1(
-		{ m_image },
-		{ m_subResourceRange },
-		0, VK_ACCESS_TRANSFER_READ_BIT,
-		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	// VKCommandTransfer 的 BUFFER2IMAGE 分支里已经插入了 UNDEFINED -> TRANSFER_DST_OPTIMAL 的布局转换，
+	// 这里不要再额外插一条（oldLayout 会被写成 UNDEFINED，而图像实际布局已不是它，属于非法用法）
 	LYJ_VK::VKCommandImageBarrier cmdImageBarrier2(
 		{ m_image },
 		{ m_subResourceRange },
@@ -375,11 +456,12 @@ void VKBufferImage::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFe
 	LYJ_VK::VKCommandTransfer cmdTransfer(m_bufferCopy->getBuffer(), m_image,
 		{ m_width, m_height, 1 }, m_subResourceRange);
 	LYJ_VK::VKImp vkImp(0);
-	vkImp.setCmds({ &cmdImageBarrier1, &cmdTransfer, &cmdImageBarrier2 });
+	vkImp.setCmds({ &cmdTransfer, &cmdImageBarrier2 });
 	vkImp.runAndWait(_queue, _fence);
 }
 void VKBufferImage::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
+	std::cerr << "VKBufferImage::download(size, data) is not implemented, use download(size) instead\n";
 }
 void* VKBufferImage::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
@@ -458,14 +540,21 @@ void VKBufferImage::destroy(bool _bf, bool _mem)
 		m_bufferCopy->destroy();
 	if (m_image && _bf)
 	{
-		vkDestroyImageView(m_device, m_imageInfo.imageView, nullptr);
-		vkDestroySampler(m_device, m_imageInfo.sampler, nullptr);
-		vkDestroyImage(m_device, m_image, nullptr);
-		// m_size = 0;
+		if (m_ownsImage) {
+			if (m_imageInfo.imageView != VK_NULL_HANDLE)
+				vkDestroyImageView(m_device, m_imageInfo.imageView, nullptr);
+			if (m_imageInfo.sampler != VK_NULL_HANDLE)
+				vkDestroySampler(m_device, m_imageInfo.sampler, nullptr);
+			vkDestroyImage(m_device, m_image, nullptr);
+		}
+		m_image = VK_NULL_HANDLE;
+		m_imageInfo.imageView = VK_NULL_HANDLE;
+		m_imageInfo.sampler = VK_NULL_HANDLE;
 	}
 	if (m_memory && _mem)
 	{
 		vkFreeMemory(m_device, m_memory, nullptr);
+		m_memory = VK_NULL_HANDLE;
 		m_capacity = 0;
 	}
 }
@@ -486,7 +575,8 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 		m_imageUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	m_memoryPropertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
-	m_size = m_width * m_height * m_channels * m_step;
+	m_ownsImage = true;
+	m_size = static_cast<VkDeviceSize>(m_width) * m_height * m_channels * m_step;
 	VkImageCreateInfo imageInfo{};
 	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	imageInfo.imageType = VK_IMAGE_TYPE_2D;
@@ -555,6 +645,8 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 }
 void VKBufferImage::create(VkImage _image, VkImageView _imageView, uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step, IMAGEVALUETYPE _imageValueType, BUFFERTYPE _type)
 {
+	// image / imageView 由调用方（例如 swapchain）持有，destroy 时不能释放
+	m_ownsImage = false;
 	m_width = _w;
 	m_height = _h;
 	m_channels = _c;
@@ -564,7 +656,7 @@ void VKBufferImage::create(VkImage _image, VkImageView _imageView, uint32_t _w, 
 	m_imageUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	m_memoryPropertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	m_type = _type;
-	m_size = m_width * m_height * m_channels;
+	m_size = static_cast<VkDeviceSize>(m_width) * m_height * m_channels * m_step;
 	m_subResourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	m_subResourceRange.baseMipLevel = 0;
 	m_subResourceRange.baseArrayLayer = 0;

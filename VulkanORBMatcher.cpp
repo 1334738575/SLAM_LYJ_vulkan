@@ -76,8 +76,14 @@ void uploadPadded(VKBufferAbr& buffer, const T* data, size_t count, VkQueue queu
 	if (count == 0)
 		return;
 	const size_t byteSize = count * sizeof(T);
+	// 64 字节对齐时直接用原指针，省掉一次整块拷贝（描述子是 8192*8*4B，正好对齐）
+	if (byteSize % 64 == 0) {
+		buffer.upload(static_cast<VkDeviceSize>(byteSize), const_cast<T*>(data), queue, fence);
+		return;
+	}
 	const size_t paddedSize = (byteSize + 63) / 64 * 64;
-	std::vector<unsigned char> upload(paddedSize, 0);
+	static thread_local std::vector<unsigned char> upload;
+	upload.assign(paddedSize, 0);
 	std::memcpy(upload.data(), data, byteSize);
 	buffer.upload(static_cast<VkDeviceSize>(paddedSize), upload.data(), queue, fence);
 }
@@ -376,9 +382,10 @@ private:
 	{
 		if (!implementation)
 			return false;
+		// paramsBuffer_ 现在是 host-visible UBO，upload 只是一次 memcpy，不再需要 submit + wait；
+		// 紧接着的 vkQueueSubmit 会保证这次主机写入对设备可见（HOST_COHERENT 内存）
+		cache.paramsBuffer_->upload(sizeof(params), const_cast<ORBMatcherParams*>(&params), cache.queue_);
 		VKFence fence;
-		cache.paramsBuffer_->upload(sizeof(params), const_cast<ORBMatcherParams*>(&params), cache.queue_, fence.ptr());
-		waitFence(fence);
 		implementation->run(cache.queue_, fence.ptr());
 		waitFence(fence);
 		return true;
@@ -422,13 +429,14 @@ void GridVK::upload(const short* cellDatas, const short* cellOffsets)
 	uploaded_ = false;
 	if (!cellDatasBuffer_ || !cellOffsetsBuffer_ || !cellDatas || !cellOffsets || queue_ == VK_NULL_HANDLE)
 		return;
-	std::vector<int> data(VKORBKPSIZE);
-	std::vector<int> offsets(static_cast<size_t>(gridW_) * gridH_ + 1);
+	static thread_local std::vector<int> data;
+	static thread_local std::vector<int> offsets;
+	data.resize(VKORBKPSIZE);
+	offsets.resize(static_cast<size_t>(gridW_) * gridH_ + 1);
 	for (size_t i = 0; i < data.size(); ++i)
 		data[i] = static_cast<int>(cellDatas[i]);
 	for (size_t i = 0; i < offsets.size(); ++i)
-		offsets[i] = static_cast<int>(cellOffsets[i]);
-	VKFence fence;
+		offsets[i] = static_cast<int>(cellOffsets[i]);	VKFence fence;
 	uploadPadded(*cellDatasBuffer_, data, queue_);
 	uploadPadded(*cellOffsetsBuffer_, offsets, queue_, fence.ptr());
 	waitFence(fence);
@@ -532,7 +540,8 @@ void ORBMatcherCacheVK::upload1(int kpSize, const float* Tcw, const float* Twc,
 	if (Pcs)
 		uploadPadded(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
 	if (hasPws1_) {
-		std::vector<float> packed(static_cast<size_t>(kpSz1_) * 4);
+		static thread_local std::vector<float> packed;
+		packed.resize(static_cast<size_t>(kpSz1_) * 4);
 		for (int i = 0; i < kpSz1_; ++i) {
 			packed[4 * i] = Pws[3 * i];
 			packed[4 * i + 1] = Pws[3 * i + 1];
@@ -561,8 +570,11 @@ void ORBMatcherCacheVK::upload2(int kpSize, const float* Tcw, const float* Twc,
 	if (hasGrid2_) {
 		const size_t gridCount = static_cast<size_t>(wGrid_) * hGrid_ * VKORBEVECELLSIZE;
 		const size_t cellCount = static_cast<size_t>(wGrid_) * hGrid_;
-		std::vector<int> grid(gridCount);
-		std::vector<int> sizes(cellCount);
+		// 线程内复用转换缓冲，避免每帧重新申请
+		static thread_local std::vector<int> grid;
+		static thread_local std::vector<int> sizes;
+		grid.resize(gridCount);
+		sizes.resize(cellCount);
 		for (size_t i = 0; i < gridCount; ++i)
 			grid[i] = static_cast<int>(featureGrid[i]);
 		for (size_t i = 0; i < cellCount; ++i)

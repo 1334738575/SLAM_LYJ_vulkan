@@ -26,7 +26,7 @@ struct Vertex
 	float uv[2];
 	float normal[3];
 };
-class VULKAN_LYJ_API VKGraphicTest
+class VKGraphicTest // 示例程序自己的类，不要使用库的导出宏
 {
 public:
 	VKGraphicTest();

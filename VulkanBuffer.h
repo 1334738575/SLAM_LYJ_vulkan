@@ -135,7 +135,35 @@ private:
 
 };
 
-class VULKAN_LYJ_API VKBufferUniform : public VKBufferDevice
+/// <summary>
+/// 主机可见（HOST_VISIBLE|HOST_COHERENT）缓冲：CPU 直接读写，不需要 staging 拷贝。
+/// 适合 UBO、每帧参数这类“写完马上就要用”的小数据：upload 只是 memcpy，
+/// 不会像 VKBufferDevice 那样每次都 vkAllocateCommandBuffers + submit + wait。
+/// 同一队列后续的 submit 会自动建立与主机写入的依赖（HOST_COHERENT 内存无需 flush）。
+/// </summary>
+class VULKAN_LYJ_API VKBufferHost : public VKBufferDevice
+{
+public:
+	VKBufferHost();
+	~VKBufferHost();
+
+	// 通过 VKBufferDevice 继承
+	void upload(VkDeviceSize _size, void* _data, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
+	void download(VkDeviceSize _size, void* _data, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
+	void* download(VkDeviceSize _size, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
+	void resetData(VkDeviceSize _size = 0, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
+	void releaseBufferCopy() override;
+	void destroy(bool _bf = true, bool _mem = true) override;
+
+protected:
+	// 首次调用时 map 并保持映射；读取时会按需要 invalidate
+	void* hostPtr(bool _bWrite);
+
+protected:
+	void* m_hostMapped = nullptr;
+};
+
+class VULKAN_LYJ_API VKBufferUniform : public VKBufferHost
 {
 public:
 	VKBufferUniform();
@@ -189,7 +217,7 @@ public:
 	inline const uint32_t getHeight() const { return m_height; };
 	inline const uint32_t getChannels() const { return m_channels; };
 	inline const uint32_t getStep() const { return m_step; };
-	inline const VkFormat getFormat() const { return m_format; };
+	inline VkFormat getFormat() const { return m_format; };
 	inline const VkImageSubresourceRange& getSubresource() const { return m_subResourceRange; };
 
 	// 通过 VKBufferAbr 继承
@@ -271,6 +299,8 @@ protected:
 	uint32_t m_step = 1;
 	VkFormat m_format = VK_FORMAT_UNDEFINED;
 	VkImageSubresourceRange m_subResourceRange{};
+	// 外部（swapchain 等）传入的 image / imageView 不归本类所有，destroy 时不能释放
+	bool m_ownsImage = true;
 };
 
 class VULKAN_LYJ_API VKBufferColorImage : public VKBufferImage

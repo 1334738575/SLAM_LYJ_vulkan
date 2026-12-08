@@ -163,7 +163,7 @@ private:
 };
 
 
-class VKCommandFiller : public VKCommandAbr
+class VULKAN_LYJ_API VKCommandFiller : public VKCommandAbr
 {
 public:
 	VKCommandFiller(VkBuffer _buffer, VkDeviceSize _size, uint32_t _data = 0, VkDeviceSize _offset=0);

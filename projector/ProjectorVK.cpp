@@ -185,7 +185,11 @@ namespace {
 
         cache.selectedFaceIds_.clear();
         cache.selectedIndices_.clear();
-        std::vector<char> used(projector.fSize, 0);
+        // 线程内复用临时缓冲，避免每次 project() 都重新分配
+        static thread_local std::vector<char> used;
+        static thread_local std::vector<uint32_t> faceUpload;
+        static thread_local std::vector<uint32_t> indexUpload;
+        used.assign(projector.fSize, 0);
         cache.selectedFaceIds_.reserve(std::min<size_t>(faceIds->size(), projector.fSize));
         cache.selectedIndices_.reserve(std::min<size_t>(faceIds->size(), projector.fSize) * 3);
 
@@ -207,8 +211,8 @@ namespace {
 
         const size_t paddedFaceCount = std::max<size_t>(16, ((cache.selectedFaceIds_.size() + 15) / 16) * 16);
         const size_t paddedIndexCount = std::max<size_t>(16, ((cache.selectedIndices_.size() + 15) / 16) * 16);
-        std::vector<uint32_t> faceUpload(paddedFaceCount, 0);
-        std::vector<uint32_t> indexUpload(paddedIndexCount, 0);
+        faceUpload.assign(paddedFaceCount, 0);
+        indexUpload.assign(paddedIndexCount, 0);
         std::copy(cache.selectedFaceIds_.begin(), cache.selectedFaceIds_.end(), faceUpload.begin());
         std::copy(cache.selectedIndices_.begin(), cache.selectedIndices_.end(), indexUpload.begin());
 
@@ -231,7 +235,8 @@ namespace {
 
         cache.selectedPointIds_.clear();
         cache.pointMask_.assign(projector.PSize, 0);
-        std::vector<char> used(projector.PSize, 0);
+        static thread_local std::vector<char> used;
+        used.assign(projector.PSize, 0);
         cache.selectedPointIds_.reserve(std::min<size_t>(pointIds->size(), projector.PSize));
 
         for (uint32_t pid : *pointIds) {
@@ -247,7 +252,8 @@ namespace {
         cache.uboComCPU_.projectPStep = (cache.uboComCPU_.projectPSize + cache.kernel_ - 1) / cache.kernel_;
 
         const size_t paddedPointCount = std::max<size_t>(16, ((cache.selectedPointIds_.size() + 15) / 16) * 16);
-        std::vector<uint32_t> pointUpload(paddedPointCount, 0);
+        static thread_local std::vector<uint32_t> pointUpload;
+        pointUpload.assign(paddedPointCount, 0);
         std::copy(cache.selectedPointIds_.begin(), cache.selectedPointIds_.end(), pointUpload.begin());
 
         LYJ_VK::VKFence uploadFence;
@@ -260,8 +266,9 @@ namespace {
         return true;
     }
 
-#define LYJ_VK_PROJECTOR_PROFILE
-#ifdef LYJ_VK_PROJECTOR_PROFILE
+// 逐阶段计时默认关闭（每帧多次 std::cout + endl 刷屏非常拖慢性能）；
+// 需要时用 -DVULKAN_LYJ_PROJECTOR_PROFILE=ON 配置 CMake 打开
+#ifdef VULKAN_LYJ_PROJECTOR_PROFILE
     class ScopedProjectTimer
     {
     public:
@@ -421,6 +428,10 @@ bool ProjectorVK::create(const float* Pws, const unsigned int _PSize,
     const float* centers, const float* fNormals, const unsigned int* faces, const unsigned int _fSize,
     float* camParams, const int w, const int h, CameraModel cameraModel)
 {
+    if (Pws == nullptr || centers == nullptr || fNormals == nullptr || faces == nullptr ||
+        camParams == nullptr || _PSize == 0 || _fSize == 0 || w <= 0 || h <= 0)
+        return false;
+
     lyjVK = GetLYJVKInstance();
     if (!lyjVK->isInited())
     {
@@ -430,6 +441,8 @@ bool ProjectorVK::create(const float* Pws, const unsigned int _PSize,
             return false;
         }
     }
+    // 重复 create 时先释放上一份资源，否则会泄漏 GPU 内存
+    release();
 
     PSize = _PSize;
     fSize = _fSize;
@@ -488,7 +501,12 @@ bool ProjectorVK::create(const float* Pws, const unsigned int _PSize,
     fence_.reset(new LYJ_VK::VKFence());
     auto& fence = *fence_;
     queue = lyjVK->getComputeQueue(0);
-    graphicQueue = lyjVK->m_graphicQueues[0];
+    graphicQueue = lyjVK->getGraphicQueue(0);
+    if (queue == VK_NULL_HANDLE || graphicQueue == VK_NULL_HANDLE)
+    {
+        std::cout << "no compute/graphics queue available for projector!" << std::endl;
+        return false;
+    }
 
     PwsBuffer.reset(new LYJ_VK::VKBufferCompute());
     PwsBuffer->upload(PBufferSize, (void*)Pws, queue, fence.ptr());
@@ -529,8 +547,12 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
     std::vector<uint32_t>* faceIds, std::vector<uint32_t>* pointIds)
 {
     LYJ_PROFILE_SCOPE("project total");
+    if (cache.queue == VK_NULL_HANDLE || cache.graphicQueue == VK_NULL_HANDLE || !cache.fence_)
+        return;
     if (!cache.built_)
         buildProjectorCache(*this, cache);
+    if (!cache.built_)
+        return;
 
     auto& fence = *cache.fence_;
     const bool useFaceIds = prepareSelectedFaces(*this, cache, faceIds);

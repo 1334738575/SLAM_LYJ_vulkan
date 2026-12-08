@@ -4,20 +4,29 @@
 #include "VulkanConfig.h"
 #include <vulkan/vulkan.hpp>
 #include <GLFW/glfw3.h>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <optional>
 #include <iostream>
 #include <set>
+#include <algorithm>
+#include <vector>
 
 
 //export
-#ifdef WIN32
-#ifdef _MSC_VER
-#define VULKAN_LYJ_API __declspec(dllexport)
+// 构建本 DLL 时定义 VULKAN_LYJ_EXPORTS(dllexport)，被其它工程包含时自动使用 dllimport；
+// 静态链接时定义 VULKAN_LYJ_STATIC 即可关闭该修饰。
+#if defined(_WIN32) || defined(WIN32)
+#  if defined(VULKAN_LYJ_STATIC)
+#    define VULKAN_LYJ_API
+#  elif defined(VULKAN_LYJ_EXPORTS)
+#    define VULKAN_LYJ_API __declspec(dllexport)
+#  else
+#    define VULKAN_LYJ_API __declspec(dllimport)
+#  endif
 #else
-#define VULKAN_LYJ_API
-#endif
-#else
-#define VULKAN_LYJ_API
+#  define VULKAN_LYJ_API
 #endif
 
 #define NSP_VULKAN_LYJ_BEGIN namespace LYJ_VK {
@@ -28,7 +37,7 @@
 	VkResult res = (f);																					\
 	if (res != VK_SUCCESS)																				\
 	{																									\
-		std::cout << "Fatal : VkResult is \"" << "FAIL" << "\" in " << __FILE__ << " at line " << __LINE__ << "\n"; \
+		std::cerr << "Fatal : VkResult is \"" << static_cast<int>(res) << "\" in " << __FILE__ << " at line " << __LINE__ << "\n"; \
 		assert(res == VK_SUCCESS);																		\
 	}																									\
 }
@@ -36,7 +45,7 @@
 NSP_VULKAN_LYJ_BEGIN
 
 
-static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
+inline VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
 	VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
 	VkDebugUtilsMessageTypeFlagsEXT messageType,
 	const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
@@ -45,23 +54,23 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
 	if (messageSeverity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
 		// Message is important enough to show
 		std::cerr << "validation layer: " << pCallbackData->pMessage << std::endl;
-		return VK_FALSE;
 	}
-	return VK_TRUE;
+	// 返回 VK_FALSE 表示“不要因为这条消息中止调用”，返回 VK_TRUE 会直接打断该 Vulkan 调用
+	return VK_FALSE;
 }
 
 
 struct QueueFamilyIndices {
 	std::optional<uint32_t> graphicsFamily;
-	bool isCompleteGraphic() {
+	bool isCompleteGraphic() const {
 		return graphicsFamily.has_value();
 	}
 	std::optional<uint32_t> presentFamily;
-	bool isCompletePresent() {
+	bool isCompletePresent() const {
 		return presentFamily.has_value();
 	}
 	std::optional<uint32_t> computeFamily;
-	bool isCompleteCompute() {
+	bool isCompleteCompute() const {
 		return computeFamily.has_value();
 	}
 };
@@ -181,7 +190,7 @@ private:
 
 };
 
-enum class VULKAN_LYJ_API BASETYPE
+enum class BASETYPE
 {
 	UINT8 = 0,
 	INT8,

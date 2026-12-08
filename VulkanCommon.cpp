@@ -21,7 +21,9 @@ VkResult VKInstance::init(bool _bGlfw, GLFWwindow* _windows, bool _bValid)
 	m_init = false;
 	m_bGlfw = _bGlfw;
 	m_bValid = _bValid;
+	m_supportInstanceExtensions.clear();
 	m_enableInstanceExtensions.clear();
+	m_supportLayers.clear();
 	m_enableLayers.clear();
 
 	auto funcCreateWinows = [&](int _w, int _h) {
@@ -66,49 +68,66 @@ VkResult VKInstance::init(bool _bGlfw, GLFWwindow* _windows, bool _bValid)
 }
 void VKInstance::clean()
 {
-	for (auto pool : m_commandPools) {
-		if (pool)
-			vkDestroyCommandPool(m_device, pool, nullptr);
+	if (m_device != VK_NULL_HANDLE) {
+		// 销毁命令池/资源前先等设备空闲，否则可能销毁仍在执行的资源
+		vkDeviceWaitIdle(m_device);
+		for (auto pool : m_commandPools) {
+			if (pool)
+				vkDestroyCommandPool(m_device, pool, nullptr);
+		}
+		vkDestroyDevice(m_device, nullptr);
+		m_device = VK_NULL_HANDLE;
 	}
 	m_commandPools.clear();
 	m_commandPoolQueues.clear();
 	m_graphicsCommandPool = VK_NULL_HANDLE;
 	m_presentCommandPool = VK_NULL_HANDLE;
 	m_computeCommandPool = VK_NULL_HANDLE;
+	m_graphicQueues.clear();
+	m_presentQueues.clear();
+	m_computeQueues.clear();
 
-	vkDestroyDevice(m_device, nullptr);
-	if (m_bGlfw) {
+	if (m_bGlfw && m_instance != VK_NULL_HANDLE && m_surface != VK_NULL_HANDLE) {
 		vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
 	}
-	if (m_bValid)
+	m_surface = VK_NULL_HANDLE;
+	if (m_bValid && m_instance != VK_NULL_HANDLE && m_debugMessenger != VK_NULL_HANDLE)
 		DestroyDebugUtilsMessengerEXT(m_instance, m_debugMessenger, nullptr);
-	vkDestroyInstance(m_instance, nullptr);
-	if (m_bGlfw) {
+	m_debugMessenger = VK_NULL_HANDLE;
+	if (m_instance != VK_NULL_HANDLE) {
+		vkDestroyInstance(m_instance, nullptr);
+		m_instance = VK_NULL_HANDLE;
+	}
+	if (m_bGlfw && m_windows != nullptr) {
 		glfwDestroyWindow(m_windows);
+		m_windows = nullptr;
 		glfwTerminate();
 	}
+	m_physicalDevice = VK_NULL_HANDLE;
+	m_init = false;
 }
 VkQueue VKInstance::getGraphicQueue(int _i)
 {
-	if (_i >= m_graphicQueues.size())
+	if (_i < 0 || static_cast<size_t>(_i) >= m_graphicQueues.size())
 		return VK_NULL_HANDLE;
 	return m_graphicQueues[_i];
 }
 VkQueue VKInstance::getPresentQueue(int _i)
 {
-	if (_i >= m_presentQueues.size())
+	if (_i < 0 || static_cast<size_t>(_i) >= m_presentQueues.size())
 		return VK_NULL_HANDLE;
 	return m_presentQueues[_i];
 }
 VkQueue VKInstance::getComputeQueue(int _i)
 {
-	if (_i >= m_computeQueues.size())
+	if (_i < 0 || static_cast<size_t>(_i) >= m_computeQueues.size())
 		return VK_NULL_HANDLE;
 	return m_computeQueues[_i];
 }
 VkCommandPool VKInstance::getCommandPool(VkQueue queue)
 {
-	for (size_t i = 0; i < m_commandPoolQueues.size(); ++i) {
+	const size_t count = std::min(m_commandPoolQueues.size(), m_commandPools.size());
+	for (size_t i = 0; i < count; ++i) {
 		if (m_commandPoolQueues[i] == queue)
 			return m_commandPools[i];
 	}
@@ -140,8 +159,16 @@ VkResult VKInstance::createInstance()
 	std::vector<const char*> neededInstanceExtensions;
 	if (m_bGlfw)
 	{
-		neededInstanceExtensions.push_back("VK_KHR_win32_surface");
-		neededInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+		// 交给 GLFW 决定平台 surface 扩展（Windows 为 VK_KHR_win32_surface，Linux 为 xcb 等）
+		uint32_t glfwExtensionCount = 0;
+		const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
+		if (glfwExtensions != nullptr && glfwExtensionCount > 0) {
+			neededInstanceExtensions.assign(glfwExtensions, glfwExtensions + glfwExtensionCount);
+		}
+		else {
+			neededInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+			neededInstanceExtensions.push_back("VK_KHR_win32_surface");
+		}
 	}
 	uint32_t extCount = 0;
 	vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
@@ -152,25 +179,25 @@ VkResult VKInstance::createInstance()
 			for (VkExtensionProperties& extension : extensions)
 				m_supportInstanceExtensions.push_back(extension.extensionName);
 	}
-	if (neededInstanceExtensions.size() > 0)
+	auto isSupported = [&](const char* _ext) {
+		return std::find_if(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), [&](const char* _v1) {
+			return strcmp(_v1, _ext) == 0;
+			}) != m_supportInstanceExtensions.end();
+		};
+	for (const char* enabledExtension : neededInstanceExtensions)
 	{
-		for (const char* enabledExtension : neededInstanceExtensions)
-		{
-			// Output message if requested extension is not available
-			if (std::find_if(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), [&](const char* _v1) {
-				return strcmp(_v1, enabledExtension) == 0;
-				}
-			) == m_supportInstanceExtensions.end())
-				//if (std::find(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), enabledExtension) == m_supportInstanceExtensions.end())
-				std::cerr << "Enabled instance extension \"" << enabledExtension << "\" is not present at instance level\n";
-			m_enableInstanceExtensions.push_back(enabledExtension);
+		// Output message if requested extension is not available
+		if (!isSupported(enabledExtension)) {
+			std::cerr << "Enabled instance extension \"" << enabledExtension << "\" is not present at instance level\n";
+			continue;
 		}
+		m_enableInstanceExtensions.push_back(enabledExtension);
 	}
 	//if (m_bValid || std::find(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != m_supportInstanceExtensions.end()) {
-	if (m_bValid ||
-		std::find_if(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), [&](const char* _v) {
-			return strcmp(_v, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
-			}) != m_supportInstanceExtensions.end()) {
+	const bool debugUtilsAvailable = isSupported(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+	if (m_bValid && !debugUtilsAvailable)
+		std::cerr << "VK_EXT_debug_utils is not present, validation layer output is disabled\n";
+	if (debugUtilsAvailable) {
 		m_enableInstanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	}
 	if (m_enableInstanceExtensions.size() > 0) {
@@ -208,45 +235,50 @@ VkResult VKInstance::createInstance()
 		createInfo.pNext = nullptr;
 	}
 	VkResult ret = vkCreateInstance(&createInfo, nullptr, &m_instance);
-	if (m_bValid) {
-		VkDebugUtilsMessengerCreateInfoEXT createMessageInfo;
+	if (ret != VK_SUCCESS)
+		return ret;
+	if (m_bValid && debugUtilsAvailable) {
+		VkDebugUtilsMessengerCreateInfoEXT createMessageInfo{};
 		populateDebugMessengerCreateInfo(createMessageInfo);
-		ret = CreateDebugUtilsMessengerEXT(m_instance, &createMessageInfo, nullptr, &m_debugMessenger);
+		VkResult messengerRet = CreateDebugUtilsMessengerEXT(m_instance, &createMessageInfo, nullptr, &m_debugMessenger);
+		if (messengerRet != VK_SUCCESS) {
+			std::cerr << "failed to create debug utils messenger: " << static_cast<int>(messengerRet) << "\n";
+			m_debugMessenger = VK_NULL_HANDLE;
+		}
 	}
 	return ret;
 }
 VkResult VKInstance::createPhysicalDevice()
 {
+	m_supportDeviceExtensions.clear();
+	m_enableDeviceExtensions.clear();
 	auto createSurface = [&](VkInstance _instance, GLFWwindow* _windows)->VkResult {
 		return glfwCreateWindowSurface(_instance, _windows, nullptr, &m_surface);
 		};
-	auto funcFindQueueFamilies = [](VkPhysicalDevice device, std::vector<VkQueueFamilyProperties>& queueFamilies, VkSurfaceKHR surface = nullptr) -> QueueFamilyIndices {
+	auto funcFindQueueFamilies = [](VkPhysicalDevice device, std::vector<VkQueueFamilyProperties>& queueFamilies, VkSurfaceKHR surface = VK_NULL_HANDLE) -> QueueFamilyIndices {
 		QueueFamilyIndices queueIndices;
 		uint32_t queueFamilyCnt = 0;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCnt, nullptr);
 		queueFamilies.resize(queueFamilyCnt);
+		if (queueFamilyCnt == 0)
+			return queueIndices;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCnt, queueFamilies.data());
-		bool bFind = false;
-		int i = 0;
-		VkBool32 presentSupport = false;
-		for (const auto& queueFamily : queueFamilies) {
+		for (uint32_t i = 0; i < queueFamilyCnt; ++i) {
+			const VkQueueFamilyProperties& queueFamily = queueFamilies[i];
 			if ((queueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT) && !queueIndices.isCompleteGraphic())
 				queueIndices.graphicsFamily = i;
 			if ((queueFamily.queueFlags & VK_QUEUE_COMPUTE_BIT) && !queueIndices.isCompleteCompute())
 				queueIndices.computeFamily = i;
-			if (queueIndices.isCompleteGraphic() && queueIndices.isCompleteGraphic())
-				break;
-			++i;
-		}
-		if (surface && queueIndices.isCompleteGraphic()) {
-			for (const auto& queueFamily : queueFamilies) {
+			if (surface && !queueIndices.isCompletePresent()) {
+				VkBool32 presentSupport = VK_FALSE;
 				vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &presentSupport);
-				if (presentSupport && i != queueIndices.graphicsFamily.value()) {
+				// present 与 graphics 允许是同一个队列族（单队列族 GPU 很常见），这里不能把它排除掉
+				if (presentSupport)
 					queueIndices.presentFamily = i;
-					break;
-				}
-				++i;
 			}
+			if (queueIndices.isCompleteGraphic() && queueIndices.isCompleteCompute() &&
+				(!surface || queueIndices.isCompletePresent()))
+				break;
 		}
 		return queueIndices;
 		};
@@ -263,13 +295,26 @@ VkResult VKInstance::createPhysicalDevice()
 		vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &presentModeCnt, nullptr);
 		if (presentModeCnt != 0) {
 			details.presentModes.resize(presentModeCnt);
-			vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &presentModeCnt, nullptr);
+			vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &presentModeCnt, details.presentModes.data());
 		}
 		return details;
 		};
-	auto funcDeviceSuitable = [&](VkPhysicalDevice device) {
+	struct DeviceCandidate
+	{
+		QueueFamilyIndices indices;
 		std::vector<VkQueueFamilyProperties> queueFamilies;
-		QueueFamilyIndices indices = funcFindQueueFamilies(device, queueFamilies, m_surface);
+		std::vector<const char*> supportExtensions;
+		SwapChainSupportDetails details;
+		VkPhysicalDeviceMemoryProperties memProperties{};
+		VkPhysicalDeviceFeatures devFeature{};
+		VkPhysicalDeviceProperties devProperties{};
+		int score = 0;
+	};
+	// 只做探测，不写入 VKInstance 的成员：避免“探测过但没被选中”的设备覆盖最终设备的状态
+	auto funcQueryDevice = [&](VkPhysicalDevice device, DeviceCandidate& candidate) {
+		candidate = DeviceCandidate{};
+		candidate.indices = funcFindQueueFamilies(device, candidate.queueFamilies, m_surface);
+		const QueueFamilyIndices& indices = candidate.indices;
 		uint32_t extensionCnt = 0;
 		vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCnt, nullptr);
 		std::vector<VkExtensionProperties> availableExtensions(extensionCnt);
@@ -291,21 +336,26 @@ VkResult VKInstance::createPhysicalDevice()
 		vkGetPhysicalDeviceFeatures(device, &devFeature);
 		vkGetPhysicalDeviceMemoryProperties(device, &memProperties);
 
-		bool ret = devFeature.geometryShader\
-			&& indices.isCompleteGraphic() && indices.isCompleteCompute() &&
-			(!m_bGlfw || (m_bGlfw && extensionsSupported && swapChainAdequate && indices.isCompletePresent()));
+		bool ret = devFeature.geometryShader &&
+			indices.isCompleteGraphic() && indices.isCompleteCompute() &&
+			(!m_bGlfw || (extensionsSupported && swapChainAdequate && indices.isCompletePresent()));
+		if (!ret)
+			return false;
 
-		if (ret) {
-			m_queueFamilies = queueFamilies;
-			m_queueIndices = indices;
-			for (const auto& extension : availableExtensions)
-				m_supportDeviceExtensions.push_back(extension.extensionName);
-			m_details = details;
-			m_memProperties = memProperties;
-			m_devFeature = devFeature;
-			m_devProperties = devProperties;
-		}
-		return ret;
+		candidate.details = std::move(details);
+		candidate.memProperties = memProperties;
+		candidate.devFeature = devFeature;
+		candidate.devProperties = devProperties;
+		for (const auto& extension : availableExtensions)
+			candidate.supportExtensions.push_back(extension.extensionName);
+		int score = 0;
+		if (devProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+			score += 1000;
+		else if (devProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+			score += 500;
+		score += static_cast<int>(devProperties.limits.maxImageDimension2D);
+		candidate.score = score;
+		return true;
 		};
 	//m_enableDeviceExtensions.push_back("VK_KHR_separate_depth_stencil_layouts");
 	//m_enableDeviceExtensions.push_back("VK_KHR_get_physical_device_properties2");
@@ -327,22 +377,24 @@ VkResult VKInstance::createPhysicalDevice()
 	std::vector<VkPhysicalDevice> devices(deviceCnt);
 	vkEnumeratePhysicalDevices(m_instance, &deviceCnt, devices.data());
 	int bestScore = -1;
+	DeviceCandidate bestCandidate;
 	for (const auto& device : devices) {
-		if (funcDeviceSuitable(device)) {
-			int score = 0;
-			if (m_devProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-				score += 1000;
-			else if (m_devProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-				score += 500;
-			score += static_cast<int>(m_devProperties.limits.maxImageDimension2D);
-			if (score > bestScore) {
-				bestScore = score;
-				m_physicalDevice = device;
-			}
+		DeviceCandidate candidate;
+		if (funcQueryDevice(device, candidate) && candidate.score > bestScore) {
+			bestScore = candidate.score;
+			bestCandidate = std::move(candidate);
+			m_physicalDevice = device;
 		}
 	}
 	if (m_physicalDevice == VK_NULL_HANDLE)
 		return VK_ERROR_INITIALIZATION_FAILED;
+	m_queueFamilies = std::move(bestCandidate.queueFamilies);
+	m_queueIndices = bestCandidate.indices;
+	m_supportDeviceExtensions = std::move(bestCandidate.supportExtensions);
+	m_details = std::move(bestCandidate.details);
+	m_memProperties = bestCandidate.memProperties;
+	m_devFeature = bestCandidate.devFeature;
+	m_devProperties = bestCandidate.devProperties;
 	return VK_SUCCESS;
 }
 VkResult VKInstance::createDeviceAndQueue()
@@ -356,18 +408,18 @@ VkResult VKInstance::createDeviceAndQueue()
 		uniqueQueueFailies.insert(m_queueIndices.presentFamily.value());
 	if (m_queueIndices.computeFamily.has_value())
 		uniqueQueueFailies.insert(m_queueIndices.computeFamily.value());
-	float queuePriority = 1.0f;
-	std::vector<std::vector<float>> queuePros(3);
-	int cnt = 0;
-	//std::vector<float> queuePros2;
-	//std::vector<float> queuePros3;
+	const float queuePriority = 1.0f;
+	std::vector<std::vector<float>> queuePros(uniqueQueueFailies.size());
+	size_t cnt = 0;
 	for (uint32_t queueFamily : uniqueQueueFailies) {
+		if (cnt >= queuePros.size())
+			break;
 		VkDeviceQueueCreateInfo queueCreateInfo{};
 		queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
 		queueCreateInfo.queueFamilyIndex = queueFamily;
 		queueCreateInfo.queueCount = m_queueFamilies[queueFamily].queueCount;
 		queuePros[cnt].assign(m_queueFamilies[queueFamily].queueCount, queuePriority);
-		queueCreateInfo.pQueuePriorities = &queuePros[cnt].front();
+		queueCreateInfo.pQueuePriorities = queuePros[cnt].data();
 		queueCreateInfos.push_back(queueCreateInfo);
 		++cnt;
 	}
@@ -380,38 +432,42 @@ VkResult VKInstance::createDeviceAndQueue()
 	createInfo.ppEnabledExtensionNames = m_enableDeviceExtensions.data();
 	createInfo.enabledLayerCount = 0;
 	VkResult ret = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_device);
+	if (ret != VK_SUCCESS) {
+		m_device = VK_NULL_HANDLE;
+		return ret;
+	}
 
 	if (m_queueIndices.isCompleteGraphic()) {
 		uint32_t fi = m_queueIndices.graphicsFamily.value();
-		int qCnt = m_queueFamilies[fi].queueCount;
+		uint32_t qCnt = m_queueFamilies[fi].queueCount;
 		m_graphicQueues.resize(qCnt);
-		for (int i = 0; i < qCnt; ++i)
+		for (uint32_t i = 0; i < qCnt; ++i)
 			vkGetDeviceQueue(m_device, fi, i, &m_graphicQueues[i]);
 	}
 	if (m_queueIndices.isCompletePresent()) {
 		uint32_t fi = m_queueIndices.presentFamily.value();
-		if (fi == m_queueIndices.graphicsFamily.value()) {
+		if (m_queueIndices.isCompleteGraphic() && fi == m_queueIndices.graphicsFamily.value()) {
 			m_presentQueues = m_graphicQueues;
 		}
 		else {
-			int qCnt = m_queueFamilies[fi].queueCount;
+			uint32_t qCnt = m_queueFamilies[fi].queueCount;
 			m_presentQueues.resize(qCnt);
-			for (int i = 0; i < qCnt; ++i)
+			for (uint32_t i = 0; i < qCnt; ++i)
 				vkGetDeviceQueue(m_device, fi, i, &m_presentQueues[i]);
 		}
 	}
 	if (m_queueIndices.isCompleteCompute()) {
 		uint32_t fi = m_queueIndices.computeFamily.value();
-		if (fi == m_queueIndices.graphicsFamily.value()) {
+		if (m_queueIndices.isCompleteGraphic() && fi == m_queueIndices.graphicsFamily.value()) {
 			m_computeQueues = m_graphicQueues;
 		}
 		else if (m_queueIndices.isCompletePresent() && m_queueIndices.presentFamily.value() == fi) {
 			m_computeQueues = m_presentQueues;
 		}
 		else {
-			int qCnt = m_queueFamilies[fi].queueCount;
+			uint32_t qCnt = m_queueFamilies[fi].queueCount;
 			m_computeQueues.resize(qCnt);
-			for (int i = 0; i < qCnt; ++i)
+			for (uint32_t i = 0; i < qCnt; ++i)
 				vkGetDeviceQueue(m_device, fi, i, &m_computeQueues[i]);
 		}
 	}
@@ -488,16 +544,18 @@ VKFence::VKFence()
 	m_device = GetLYJVKInstance()->m_device;
 	VkFenceCreateInfo fenceCreateInfo{};
 	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	vkCreateFence(m_device, &fenceCreateInfo, nullptr, &m_fence);
+	VK_CHECK_RESULT(vkCreateFence(m_device, &fenceCreateInfo, nullptr, &m_fence));
 }
 VKFence::~VKFence()
 {
 	if (m_fence)
 		vkDestroyFence(m_device, m_fence, nullptr);
 }
-inline VkFence VKFence::ptr() { return m_fence; };
-inline void VKFence::wait() { vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, UINT64_MAX); };
-inline void VKFence::reset() { vkResetFences(m_device, 1, &m_fence); };
+// 注意：这些函数在头文件里没有 inline，这里也不能加 inline，
+// 否则可能不生成外部符号，导致其它 TU 链接失败（或出现多份副本）。
+VkFence VKFence::ptr() { return m_fence; };
+void VKFence::wait() { VK_CHECK_RESULT(vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, UINT64_MAX)); };
+void VKFence::reset() { VK_CHECK_RESULT(vkResetFences(m_device, 1, &m_fence)); };
 
 
 
@@ -507,14 +565,14 @@ VKSemaphore::VKSemaphore()
 	m_device = GetLYJVKInstance()->m_device;
 	VkSemaphoreCreateInfo semaphoreCreateInfo{};
 	semaphoreCreateInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-	vkCreateSemaphore(m_device, &semaphoreCreateInfo, nullptr, &m_semaphore);
+	VK_CHECK_RESULT(vkCreateSemaphore(m_device, &semaphoreCreateInfo, nullptr, &m_semaphore));
 }
 VKSemaphore::~VKSemaphore()
 {
 	if (m_semaphore)
 		vkDestroySemaphore(m_device, m_semaphore, nullptr);
 }
-inline VkSemaphore VKSemaphore::ptr() { return m_semaphore; }
+VkSemaphore VKSemaphore::ptr() { return m_semaphore; }
 
 
 

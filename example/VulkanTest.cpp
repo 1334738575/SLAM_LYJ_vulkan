@@ -354,6 +354,10 @@ void VKGraphicTest::drawFrame()
 }
 void VKGraphicTest::cleanup()
 {
+	// 非 present 分支的 drawFrame() 不会等 m_fence，销毁前必须先等设备空闲
+	if (m_lyjVK && m_lyjVK->m_device != VK_NULL_HANDLE)
+		vkDeviceWaitIdle(m_lyjVK->m_device);
+
 	m_fence = nullptr;
 	m_availableSemaphore = nullptr;
 	m_finishedSemaphore = nullptr;
