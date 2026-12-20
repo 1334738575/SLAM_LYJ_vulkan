@@ -1,6 +1,6 @@
 #include "VulkanORBMatcher.h"
 
-#include "VulkanConfig.h"
+#include "VulkanMatcherCommon.h"
 #include "VulkanDefines.h"
 
 #include <algorithm>
@@ -10,6 +10,8 @@
 #include <vector>
 
 NSP_VULKAN_LYJ_BEGIN
+
+using namespace matcher;
 
 namespace {
 
@@ -43,86 +45,6 @@ struct alignas(16) ORBMatcherParams
 };
 
 static_assert(sizeof(ORBMatcherParams) == 272, "ORB matcher UBO layout must match GLSL std140 layout");
-
-template <typename T>
-void destroyPtr(std::shared_ptr<T>& ptr)
-{
-	if (ptr) {
-		ptr->destroy();
-		ptr.reset();
-	}
-}
-
-bool ensureVulkan()
-{
-	auto* instance = GetLYJVKInstance();
-	if (instance->isInited())
-		return true;
-	return instance->init(false, nullptr, false) == VK_SUCCESS;
-}
-
-VkQueue getComputeQueue(unsigned int queueIndex)
-{
-	auto* instance = GetLYJVKInstance();
-	VkQueue queue = instance->getComputeQueue(static_cast<int>(queueIndex));
-	if (queue == VK_NULL_HANDLE)
-		queue = instance->getComputeQueue(0);
-	return queue;
-}
-
-template <typename T>
-void uploadPadded(VKBufferAbr& buffer, const T* data, size_t count, VkQueue queue, VkFence fence = VK_NULL_HANDLE)
-{
-	if (count == 0)
-		return;
-	const size_t byteSize = count * sizeof(T);
-	// 64 字节对齐时直接用原指针，省掉一次整块拷贝（描述子是 8192*8*4B，正好对齐）
-	if (byteSize % 64 == 0) {
-		buffer.upload(static_cast<VkDeviceSize>(byteSize), const_cast<T*>(data), queue, fence);
-		return;
-	}
-	const size_t paddedSize = (byteSize + 63) / 64 * 64;
-	static thread_local std::vector<unsigned char> upload;
-	upload.assign(paddedSize, 0);
-	std::memcpy(upload.data(), data, byteSize);
-	buffer.upload(static_cast<VkDeviceSize>(paddedSize), upload.data(), queue, fence);
-}
-
-template <typename T>
-void uploadPadded(VKBufferAbr& buffer, const std::vector<T>& data, VkQueue queue, VkFence fence = VK_NULL_HANDLE)
-{
-	uploadPadded(buffer, data.data(), data.size(), queue, fence);
-}
-
-void setIdentity(std::array<float, 12>& transform)
-{
-	transform.fill(0.0f);
-	transform[0] = 1.0f;
-	transform[4] = 1.0f;
-	transform[8] = 1.0f;
-}
-
-void copyTransform(std::array<float, 12>& destination, const float* source)
-{
-	if (source)
-		std::copy(source, source + 12, destination.begin());
-}
-
-void makeTransformRows(float* rows, const std::array<float, 12>& transform)
-{
-	rows[0] = transform[0];
-	rows[1] = transform[3];
-	rows[2] = transform[6];
-	rows[3] = transform[9];
-	rows[4] = transform[1];
-	rows[5] = transform[4];
-	rows[6] = transform[7];
-	rows[7] = transform[10];
-	rows[8] = transform[2];
-	rows[9] = transform[5];
-	rows[10] = transform[8];
-	rows[11] = transform[11];
-}
 
 void computeFundamentalRows(float* rows, const std::array<float, 12>& Tcw2,
 	const std::array<float, 12>& Twc1, const float* camera)
@@ -185,18 +107,6 @@ void computeFundamentalRows(float* rows, const std::array<float, 12>& Tcw2,
 	}
 }
 
-void initializeComputeBuffer(std::shared_ptr<VKBufferCompute>& buffer, VkDeviceSize size)
-{
-	buffer.reset(new VKBufferCompute());
-	buffer->resize(size);
-}
-
-void waitFence(VKFence& fence)
-{
-	fence.wait();
-	fence.reset();
-}
-
 } // namespace
 
 class ORBMatcherVK
@@ -223,7 +133,8 @@ public:
 		if (!validCommon(cache, distThDesc, nnTh, use3D, true))
 			return false;
 		buildBF(cache);
-		return run(cache, cache.matchBFImp_, makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D));
+		return run(cache, *cache.matchBFImp_, *cache.matchBFPipeline_,
+			makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D));
 	}
 
 	bool matchF(ORBMatcherCacheVK& cache, int distThDesc, float nnTh, char use3D, float squareDistTh3D)
@@ -232,7 +143,8 @@ public:
 			!cache.hasKps1_ || !cache.hasGrid2_)
 			return false;
 		buildF(cache);
-		return run(cache, cache.matchFImp_, makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D));
+		return run(cache, *cache.matchFImp_, *cache.matchFPipeline_,
+			makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D, true));
 	}
 
 	bool matchPro(ORBMatcherCacheVK& cache, GridVK& grid, int distThDesc, float nnTh,
@@ -242,29 +154,13 @@ public:
 			!cache.hasPws1_ || !grid.uploaded_)
 			return false;
 		buildPro(cache, grid);
-		return run(cache, cache.matchProImp_, makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D));
+		return run(cache, *cache.matchProImp_, *cache.matchProPipeline_,
+			makeParams(cache, distThDesc, nnTh, use3D, squareDistTh3D));
 	}
 
 	void downloadResult(ORBMatcherCacheVK& cache, short* matched2to1, short* matched1to2)
 	{
-		if (!matched2to1 || cache.kpSz1_ <= 0)
-			return;
-		const size_t resultSize = static_cast<size_t>(cache.kpSz1_) * sizeof(int);
-		VKFence fence;
-		void* data = cache.match2to1Buffer_->download(resultSize, cache.queue_, fence.ptr());
-		if (!data)
-			return;
-		waitFence(fence);
-		cache.match2to1Buffer_->invalidateBufferCopy(resultSize);
-		const int* gpuMatches = static_cast<const int*>(data);
-		for (int i = 0; i < cache.kpSz1_; ++i) {
-			const int match = gpuMatches[i];
-			if (match < 0 || match >= cache.kpSz2_)
-				continue;
-			matched2to1[i] = static_cast<short>(match);
-			if (matched1to2 && matched1to2[match] == -1)
-				matched1to2[match] = static_cast<short>(i);
-		}
+		downloadMatches(*cache.match2to1Buffer_, cache.kpSz1_, cache.kpSz2_, matched2to1, matched1to2);
 	}
 
 private:
@@ -282,7 +178,7 @@ private:
 	}
 
 	ORBMatcherParams makeParams(const ORBMatcherCacheVK& cache, int distThDesc, float nnTh,
-		char use3D, float squareDistTh3D) const
+		char use3D, float squareDistTh3D, bool epipolar = false) const
 	{
 		ORBMatcherParams params;
 		params.kpSz1 = cache.kpSz1_;
@@ -303,7 +199,7 @@ private:
 		makeTransformRows(params.Twc1Rows, cache.Twc1_);
 		makeTransformRows(params.Twc2Rows, cache.Twc2_);
 		makeTransformRows(params.Tcw2Rows, cache.Tcw2_);
-		if (hasCamera_)
+		if (epipolar && cameraModel_ == CameraModel::Pinhole)
 			computeFundamentalRows(params.fundamentalRows, cache.Tcw2_, cache.Twc1_, camera_.data());
 		if (cameraModel_ == CameraModel::Fisheye) {
 			params.distortion[0] = camera_[4];
@@ -318,7 +214,7 @@ private:
 	{
 		if (cache.matchBFPipeline_)
 			return;
-		const std::string path = std::string(VULKAN_LYJ_HOME_PATH) + "/shader/orb/matchBF.comp.spv";
+		const std::string path = shaderDirectory() + "/orb/matchBF.comp.spv";
 		cache.matchBFPipeline_.reset(new VKPipelineCompute(path));
 		cache.matchBFPipeline_->setBufferBinding(0, cache.paramsBuffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(1, cache.descs1Buffer_.get());
@@ -326,17 +222,15 @@ private:
 		cache.matchBFPipeline_->setBufferBinding(3, cache.Pcs1Buffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(4, cache.Pcs2Buffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(5, cache.match2to1Buffer_.get());
-		cache.matchBFPipeline_->setRunKernel(VKORBKPSIZE, 1, 1, 256, 1, 1);
 		VK_CHECK_RESULT(cache.matchBFPipeline_->build());
-		cache.matchBFImp_.reset(new VKImp(0));
-		cache.matchBFImp_->setCmds({ cache.matchBFPipeline_.get() });
+		cache.matchBFImp_ = std::make_shared<MatcherDispatch>();
 	}
 
 	void buildF(ORBMatcherCacheVK& cache)
 	{
 		if (cache.matchFPipeline_)
 			return;
-		const std::string path = std::string(VULKAN_LYJ_HOME_PATH) + "/shader/orb/matchF.comp.spv";
+		const std::string path = shaderDirectory() + "/orb/matchF.comp.spv";
 		cache.matchFPipeline_.reset(new VKPipelineCompute(path));
 		cache.matchFPipeline_->setBufferBinding(0, cache.paramsBuffer_.get());
 		cache.matchFPipeline_->setBufferBinding(1, cache.kps1Buffer_.get());
@@ -345,21 +239,19 @@ private:
 		cache.matchFPipeline_->setBufferBinding(4, cache.Pcs1Buffer_.get());
 		cache.matchFPipeline_->setBufferBinding(5, cache.Pcs2Buffer_.get());
 		cache.matchFPipeline_->setBufferBinding(6, cache.featureGrid2Buffer_.get());
-		cache.matchFPipeline_->setBufferBinding(7, cache.featureGrid2SizesBuffer_.get());
+		cache.matchFPipeline_->setBufferBinding(7, cache.featureGrid2OffsetsBuffer_.get());
 		cache.matchFPipeline_->setBufferBinding(8, cache.match2to1Buffer_.get());
-		cache.matchFPipeline_->setRunKernel(VKORBKPSIZE, 1, 1, 256, 1, 1);
 		VK_CHECK_RESULT(cache.matchFPipeline_->build());
-		cache.matchFImp_.reset(new VKImp(0));
-		cache.matchFImp_->setCmds({ cache.matchFPipeline_.get() });
+		cache.matchFImp_ = std::make_shared<MatcherDispatch>();
 	}
 
 	void buildPro(ORBMatcherCacheVK& cache, GridVK& grid)
 	{
-		if (cache.matchProPipeline_ && cache.boundGrid_ == &grid)
+		if (cache.matchProPipeline_ && cache.boundGridData_.lock() == grid.cellDatasBuffer_)
 			return;
 		destroyPtr(cache.matchProImp_);
 		destroyPtr(cache.matchProPipeline_);
-		const std::string path = std::string(VULKAN_LYJ_HOME_PATH) + "/shader/orb/matchPro.comp.spv";
+		const std::string path = shaderDirectory() + "/orb/matchPro.comp.spv";
 		cache.matchProPipeline_.reset(new VKPipelineCompute(path));
 		cache.matchProPipeline_->setBufferBinding(0, cache.paramsBuffer_.get());
 		cache.matchProPipeline_->setBufferBinding(1, cache.descs1Buffer_.get());
@@ -370,24 +262,16 @@ private:
 		cache.matchProPipeline_->setBufferBinding(6, grid.cellDatasBuffer_.get());
 		cache.matchProPipeline_->setBufferBinding(7, grid.cellOffsetsBuffer_.get());
 		cache.matchProPipeline_->setBufferBinding(8, cache.match2to1Buffer_.get());
-		cache.matchProPipeline_->setRunKernel(VKORBKPSIZE, 1, 1, 256, 1, 1);
 		VK_CHECK_RESULT(cache.matchProPipeline_->build());
-		cache.matchProImp_.reset(new VKImp(0));
-		cache.matchProImp_->setCmds({ cache.matchProPipeline_.get() });
-		cache.boundGrid_ = &grid;
+		cache.matchProImp_ = std::make_shared<MatcherDispatch>();
+		cache.boundGridData_ = grid.cellDatasBuffer_;
 	}
 
-	bool run(ORBMatcherCacheVK& cache, const std::shared_ptr<VKImp>& implementation,
-		const ORBMatcherParams& params)
+	bool run(ORBMatcherCacheVK& cache, MatcherDispatch& dispatch, VKPipelineCompute& pipeline,
+		ORBMatcherParams params)
 	{
-		if (!implementation)
-			return false;
-		// paramsBuffer_ 现在是 host-visible UBO，upload 只是一次 memcpy，不再需要 submit + wait；
-		// 紧接着的 vkQueueSubmit 会保证这次主机写入对设备可见（HOST_COHERENT 内存）
-		cache.paramsBuffer_->upload(sizeof(params), const_cast<ORBMatcherParams*>(&params), cache.queue_);
-		VKFence fence;
-		implementation->run(cache.queue_, fence.ptr());
-		waitFence(fence);
+		cache.paramsBuffer_->upload(sizeof(params), &params, cache.queue_);
+		dispatch.run(pipeline, cache.queue_, cache.kpSz1_);
 		return true;
 	}
 
@@ -431,15 +315,12 @@ void GridVK::upload(const short* cellDatas, const short* cellOffsets)
 		return;
 	static thread_local std::vector<int> data;
 	static thread_local std::vector<int> offsets;
-	data.resize(VKORBKPSIZE);
-	offsets.resize(static_cast<size_t>(gridW_) * gridH_ + 1);
-	for (size_t i = 0; i < data.size(); ++i)
-		data[i] = static_cast<int>(cellDatas[i]);
-	for (size_t i = 0; i < offsets.size(); ++i)
-		offsets[i] = static_cast<int>(cellOffsets[i]);	VKFence fence;
-	uploadPadded(*cellDatasBuffer_, data, queue_);
-	uploadPadded(*cellOffsetsBuffer_, offsets, queue_, fence.ptr());
-	waitFence(fence);
+	const size_t cellCount = static_cast<size_t>(gridW_) * gridH_;
+	offsets.assign(cellOffsets, cellOffsets + cellCount + 1);
+	const int used = std::clamp(*std::max_element(offsets.begin(), offsets.end()), 0, VKORBKPSIZE);
+	data.assign(cellDatas, cellDatas + used);
+	uploadValues(*cellDatasBuffer_, data.data(), data.size(), queue_);
+	uploadValues(*cellOffsetsBuffer_, offsets.data(), offsets.size(), queue_);
 	uploaded_ = true;
 }
 
@@ -486,9 +367,8 @@ void ORBMatcherCacheVK::init(unsigned int queueIndex)
 	initializeComputeBuffer(Pcs1Buffer_, VKORBKPSIZE * 3 * sizeof(float));
 	initializeComputeBuffer(Pcs2Buffer_, VKORBKPSIZE * 3 * sizeof(float));
 	initializeComputeBuffer(Pws1Buffer_, VKORBKPSIZE * 4 * sizeof(float));
-	initializeComputeBuffer(featureGrid2Buffer_, wGrid_ * hGrid_ * VKORBEVECELLSIZE * sizeof(int));
-	initializeComputeBuffer(featureGrid2SizesBuffer_, wGrid_ * hGrid_ * sizeof(int));
-	initializeComputeBuffer(match2to1Buffer_, VKORBKPSIZE * sizeof(int));
+	match2to1Buffer_ = std::make_shared<VKBufferHostStorage>(true);
+	match2to1Buffer_->resize(VKORBKPSIZE * sizeof(int));
 }
 
 void ORBMatcherCacheVK::release()
@@ -507,9 +387,9 @@ void ORBMatcherCacheVK::release()
 	destroyPtr(Pcs2Buffer_);
 	destroyPtr(Pws1Buffer_);
 	destroyPtr(featureGrid2Buffer_);
-	destroyPtr(featureGrid2SizesBuffer_);
+	destroyPtr(featureGrid2OffsetsBuffer_);
 	destroyPtr(match2to1Buffer_);
-	boundGrid_ = nullptr;
+	boundGridData_.reset();
 	queue_ = VK_NULL_HANDLE;
 	kpSz1_ = 0;
 	kpSz2_ = 0;
@@ -536,9 +416,9 @@ void ORBMatcherCacheVK::upload1(int kpSize, const float* Tcw, const float* Twc,
 	if (kpSz1_ == 0 || !descriptors || queue_ == VK_NULL_HANDLE)
 		return;
 	if (keypoints)
-		uploadPadded(*kps1Buffer_, keypoints, static_cast<size_t>(kpSz1_) * 2, queue_);
+		uploadValues(*kps1Buffer_, keypoints, static_cast<size_t>(kpSz1_) * 2, queue_);
 	if (Pcs)
-		uploadPadded(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
+		uploadValues(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
 	if (hasPws1_) {
 		static thread_local std::vector<float> packed;
 		packed.resize(static_cast<size_t>(kpSz1_) * 4);
@@ -548,11 +428,9 @@ void ORBMatcherCacheVK::upload1(int kpSize, const float* Tcw, const float* Twc,
 			packed[4 * i + 2] = Pws[3 * i + 2];
 			packed[4 * i + 3] = validPws[i] == 0 ? 0.0f : 1.0f;
 		}
-		uploadPadded(*Pws1Buffer_, packed, queue_);
+		uploadValues(*Pws1Buffer_, packed.data(), packed.size(), queue_);
 	}
-	VKFence fence;
-	uploadPadded(*descs1Buffer_, descriptors, static_cast<size_t>(kpSz1_) * 8, queue_, fence.ptr());
-	waitFence(fence);
+	uploadValues(*descs1Buffer_, descriptors, static_cast<size_t>(kpSz1_) * 8, queue_);
 }
 
 void ORBMatcherCacheVK::upload2(int kpSize, const float* Tcw, const float* Twc,
@@ -568,52 +446,41 @@ void ORBMatcherCacheVK::upload2(int kpSize, const float* Tcw, const float* Twc,
 	if (kpSz2_ == 0 || !descriptors || queue_ == VK_NULL_HANDLE)
 		return;
 	if (hasGrid2_) {
-		const size_t gridCount = static_cast<size_t>(wGrid_) * hGrid_ * VKORBEVECELLSIZE;
 		const size_t cellCount = static_cast<size_t>(wGrid_) * hGrid_;
-		// 线程内复用转换缓冲，避免每帧重新申请
+		if (!featureGrid2Buffer_) {
+			initializeComputeBuffer(featureGrid2Buffer_, cellCount * VKORBEVECELLSIZE * sizeof(int));
+			initializeComputeBuffer(featureGrid2OffsetsBuffer_, (cellCount + 1) * sizeof(int));
+		}
+		// Store only live entries. Adjacent offsets delimit each cell, including empty cells.
 		static thread_local std::vector<int> grid;
-		static thread_local std::vector<int> sizes;
-		grid.resize(gridCount);
-		sizes.resize(cellCount);
-		for (size_t i = 0; i < gridCount; ++i)
-			grid[i] = static_cast<int>(featureGrid[i]);
-		for (size_t i = 0; i < cellCount; ++i)
-			sizes[i] = std::min<int>(static_cast<unsigned char>(featureGridSizes[i]), VKORBEVECELLSIZE);
-		uploadPadded(*featureGrid2Buffer_, grid, queue_);
-		uploadPadded(*featureGrid2SizesBuffer_, sizes, queue_);
+		static thread_local std::vector<int> offsets;
+		grid.clear();
+		offsets.resize(cellCount + 1);
+		for (size_t cell = 0; cell < cellCount; ++cell) {
+			offsets[cell] = static_cast<int>(grid.size());
+			const int count = std::min<int>(static_cast<unsigned char>(featureGridSizes[cell]), VKORBEVECELLSIZE);
+			if (count) {
+				const short* begin = featureGrid + cell * VKORBEVECELLSIZE;
+				grid.insert(grid.end(), begin, begin + count);
+			}
+		}
+		offsets[cellCount] = static_cast<int>(grid.size());
+		uploadValues(*featureGrid2Buffer_, grid.data(), grid.size(), queue_);
+		uploadValues(*featureGrid2OffsetsBuffer_, offsets.data(), offsets.size(), queue_);
 	}
 	if (Pcs)
-		uploadPadded(*Pcs2Buffer_, Pcs, static_cast<size_t>(kpSz2_) * 3, queue_);
-	VKFence fence;
-	uploadPadded(*descs2Buffer_, descriptors, static_cast<size_t>(kpSz2_) * 8, queue_, fence.ptr());
-	waitFence(fence);
+		uploadValues(*Pcs2Buffer_, Pcs, static_cast<size_t>(kpSz2_) * 3, queue_);
+	uploadValues(*descs2Buffer_, descriptors, static_cast<size_t>(kpSz2_) * 8, queue_);
 }
 
 void ORBMatcherCacheVK::upload1(int kpSize, const unsigned int* descriptors)
 {
-	hasDescs1_ = descriptors != nullptr;
-	hasKps1_ = false;
-	hasPcs1_ = false;
-	hasPws1_ = false;
-	kpSz1_ = hasDescs1_ ? std::clamp(kpSize, 0, VKORBKPSIZE) : 0;
-	if (kpSz1_ == 0 || queue_ == VK_NULL_HANDLE)
-		return;
-	VKFence fence;
-	uploadPadded(*descs1Buffer_, descriptors, static_cast<size_t>(kpSz1_) * 8, queue_, fence.ptr());
-	waitFence(fence);
+	upload1(kpSize, nullptr, nullptr, nullptr, descriptors);
 }
 
 void ORBMatcherCacheVK::upload2(int kpSize, const unsigned int* descriptors)
 {
-	hasDescs2_ = descriptors != nullptr;
-	hasPcs2_ = false;
-	hasGrid2_ = false;
-	kpSz2_ = hasDescs2_ ? std::clamp(kpSize, 0, VKORBKPSIZE) : 0;
-	if (kpSz2_ == 0 || queue_ == VK_NULL_HANDLE)
-		return;
-	VKFence fence;
-	uploadPadded(*descs2Buffer_, descriptors, static_cast<size_t>(kpSz2_) * 8, queue_, fence.ptr());
-	waitFence(fence);
+	upload2(kpSize, nullptr, nullptr, nullptr, nullptr, nullptr, descriptors);
 }
 
 namespace {

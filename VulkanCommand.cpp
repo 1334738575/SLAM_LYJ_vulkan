@@ -216,25 +216,7 @@ void VKCommandTransfer::record(VkCommandBuffer _cmdBuffer)
         break;
     }
     case TRANSTYPE::IMAGE2BUFFER: {
-        // 设置图像布局
-        VkImageMemoryBarrier barrier = {};
-        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.srcAccessMask = 0;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = m_srcImage;
-        barrier.subresourceRange = m_srcSubResourceRange;
-
-        // 提交图像布局转换
-        vkCmdPipelineBarrier(
-            _cmdBuffer,
-            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            0, 0, nullptr, 0, nullptr, 1, &barrier);
-
+        // The caller transitions the source to TRANSFER_SRC_OPTIMAL.
         VkBufferImageCopy imageBufferCopy{};
         imageBufferCopy.bufferOffset = m_offsetDst;
         imageBufferCopy.bufferRowLength = 0;//meas row length in texels

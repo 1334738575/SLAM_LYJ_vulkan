@@ -13,12 +13,16 @@ NSP_VULKAN_LYJ_BEGIN
 
 typedef void* ProVKHandle;
 typedef void* ProVKCacheHandle;
+// Face centers are optional. The projector uses vertex positions, faces and normals.
 VULKAN_LYJ_API ProVKHandle initProjectorVK(
 	const float* Pws, const unsigned int PSize,
 	const float* centers, const float* fNormals, const unsigned int* faces, const unsigned int fSize,
 	float* camParams, const int w, const int h, CameraModel cameraModel = CameraModel::Pinhole);
 VULKAN_LYJ_API unsigned int getProjectorVKQueueCount(ProVKHandle handle);
 VULKAN_LYJ_API ProVKCacheHandle initProjectorVKCache(ProVKHandle handle, unsigned int queueIndex = 0);
+// Overrides the camera only for this cache. Size output images for the new resolution.
+VULKAN_LYJ_API bool setProjectorVKCamera(ProVKHandle handle, ProVKCacheHandle cacheHandle,
+	const float* camParams, int w, int h, CameraModel cameraModel = CameraModel::Pinhole);
 VULKAN_LYJ_API void releaseProjectorVKCache(ProVKCacheHandle cacheHandle);
 VULKAN_LYJ_API void projectVK(ProVKHandle handle, ProVKCacheHandle cacheHandle,
 	float* Tcw,

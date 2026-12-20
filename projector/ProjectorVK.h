@@ -42,7 +42,7 @@ struct UBOProjectGraph
     float csTh;
     uint32_t useFaceIds;
     uint32_t usePointIds;
-    uint32_t padding1;
+    float minD;
     uint32_t padding2;
 };
 
@@ -67,34 +67,34 @@ public:
     std::vector<float> depths_;
     std::vector<uint32_t> PValids_;
     std::vector<uint32_t> fValids_;
+    std::vector<bool> usedFaces_;
     std::vector<uint32_t> selectedFaceIds_;
     std::vector<uint32_t> selectedIndices_;
     std::vector<uint32_t> selectedPointIds_;
     std::vector<uint32_t> pointMask_;
 
-    std::shared_ptr<VKBufferCompute> TBuffer;
+    std::shared_ptr<VKBufferHostStorage> TBuffer;
     std::shared_ptr<LYJ_VK::VKBufferUniform> uboCom;
     std::shared_ptr<LYJ_VK::VKBufferUniform> uboGraph;
     std::shared_ptr<LYJ_VK::VKBufferCompute> uvPsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fncsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferCompute> uvfcsBuffer;
 
     std::shared_ptr<LYJ_VK::VKBufferCompute> PValidsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fValidsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferCompute> selectedFaceIdsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferCompute> selectedPointIdsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferCompute> pointMaskBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferIndex> selectedIndBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferHostStorage> selectedFaceIdsBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferHostStorage> selectedPointIdsBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferHostStorage> pointMaskBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferHostStorage> selectedIndBuffer;
     std::shared_ptr<LYJ_VK::VKBufferImage> fIdsImgBuffer;
     std::shared_ptr<LYJ_VK::VKBufferImage> depthsImgBuffer;
 
 
-    uint32_t kernel_ = 1024;
+    static constexpr uint32_t kernel_ = 128;
     VkDeviceSize PBufferSize;
     VkDeviceSize fBufferSize;
     std::shared_ptr<VKFence> fence_;
-    VkQueue queue;
-    VkQueue graphicQueue;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkQueue graphicQueue = VK_NULL_HANDLE;
     VkDeviceSize fIdsBufferSize;
     VkDeviceSize PValidsBufferSize;
     VkDeviceSize fValidsBufferSize;
@@ -104,11 +104,20 @@ public:
     VkDeviceSize selectedIndBufferSize;
     uint32_t selectedIndexCount = 0;
 
-    std::vector<std::shared_ptr<VKCommandAbr>> cmdBars;
+    std::weak_ptr<VKBufferCompute> boundVertices;
+    VKCommandList commands;
+    VKBufferTrans* depthReadback = nullptr;
+    VKBufferTrans* faceIdReadback = nullptr;
+    VKBufferTrans* pointReadback = nullptr;
+    VKBufferTrans* faceReadback = nullptr;
+    uint32_t recordedIndexCount = 0;
+    uint32_t recordedPointCount = 0;
+    uint32_t recordedOutputs = 0;
+    bool recordedFaceSelection = false;
+    bool recordedPointSelection = false;
 
     //shader
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransV;
-    std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransF;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransN;
     std::shared_ptr<LYJ_VK::VKPipelineGraphics> graphDepth;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckV;
@@ -116,19 +125,7 @@ public:
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckSelectedV;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckSelectedF;
 
-    //imp
-    std::shared_ptr<LYJ_VK::VKImp> impTransV;
-    std::shared_ptr<LYJ_VK::VKImp> impTransF;
-    std::shared_ptr<LYJ_VK::VKImp> impTransN;
-    std::shared_ptr<LYJ_VK::VKImp> impTransUVZ;
-    std::shared_ptr<LYJ_VK::VKImp> impDepths;
-    std::shared_ptr<LYJ_VK::VKImp> impDepthToShaderRead;
-    std::shared_ptr<LYJ_VK::VKImp> impCheckV;
-    std::shared_ptr<LYJ_VK::VKImp> impCheckF;
-    std::shared_ptr<LYJ_VK::VKImp> impCheckSelectedV;
-    std::shared_ptr<LYJ_VK::VKImp> impCheckSelectedF;
-    std::shared_ptr<LYJ_VK::VKImp> impProjectFull;
-
+    std::shared_ptr<LYJ_VK::VKImp> submission;
 
     void init(unsigned int _PSize, unsigned int _fSize, int _w, int _h, uint32_t _queueIndex = 0);
 private:
@@ -147,6 +144,9 @@ public:
 
     uint32_t getQueueCount() const;
 
+    bool setCamera(ProjectorCacheVK& cache, const float* camParams, int w, int h,
+        CameraModel cameraModel = CameraModel::Pinhole);
+
     void project(ProjectorCacheVK& cache,
         float* Tcw,
         float* depths, unsigned int* fIds, char* allVisiblePIds, char* allVisibleFIds,
@@ -162,21 +162,13 @@ public:
     int h_ = 0;
     UBOProjectCompute uboComCPU_{};
     UBOProjectGraph uboGraphCPU_{};
-    uint32_t kernel_ = 1024;
+    static constexpr uint32_t kernel_ = 128;
     VkDeviceSize PBufferSize = 0;
     VkDeviceSize fBufferSize = 0;
     std::shared_ptr<LYJ_VK::VKBufferCompute> PwsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferCompute> fcwsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fnsBuffer;
-    std::shared_ptr<LYJ_VK::VKBufferIndex> indBuffer;
     std::vector<uint32_t> faces_;
-
-private:
-    LYJ_VK::VKInstance* lyjVK = nullptr;
-    VkQueue queue = VK_NULL_HANDLE;
-    VkQueue graphicQueue = VK_NULL_HANDLE;
-    std::shared_ptr<LYJ_VK::VKFence> fence_;
 
 };
 

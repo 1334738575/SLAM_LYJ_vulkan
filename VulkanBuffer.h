@@ -6,6 +6,8 @@
 
 
 NSP_VULKAN_LYJ_BEGIN
+class VKCommandList;
+
 class VULKAN_LYJ_API VKBufferAbr
 {
 public:
@@ -42,6 +44,7 @@ public:
 protected:
 	VkResult createVkBuffer();
 	VkResult createVkMemory();
+	VkResult syncMappedRange(VkDeviceSize size, VkDeviceSize offset, bool hostWrite);
 	VkResult flush(VkDeviceSize size = VK_WHOLE_SIZE, VkDeviceSize offset = 0);//对device可见
 	VkResult invalidate(VkDeviceSize size = VK_WHOLE_SIZE, VkDeviceSize offset = 0);//对host可见
 	void setupDescriptor(VkDeviceSize size = VK_WHOLE_SIZE, VkDeviceSize offset = 0);
@@ -51,6 +54,8 @@ protected:
 	VkDevice m_device = VK_NULL_HANDLE;
 
 	VkMemoryPropertyFlags m_memoryPropertyFlags{};
+	VkMemoryPropertyFlags m_allocatedFlags{};
+	uint32_t m_memoryType = UINT32_MAX;
 	VkDeviceSize m_size = 0;
 	VkDeviceSize m_capacity = 0;
 	VkDeviceMemory m_memory = VK_NULL_HANDLE;
@@ -84,8 +89,7 @@ public:
 	void destroy(bool _bf = true, bool _mem = true) override;
 	VkResult invalidateHost(VkDeviceSize size = VK_WHOLE_SIZE, VkDeviceSize offset = 0);
 private:
-	VkResult mapGPU2CPU(VkDeviceSize _size = VK_WHOLE_SIZE, VkDeviceSize _offset = 0);
-	void copyTo(void* _data, VkDeviceSize _size, bool _isFromoCPU);
+	void* mapGPU2CPU(VkDeviceSize size);
 	void unmapGPU2CPU();
 
 private:
@@ -117,6 +121,8 @@ public:
 	void resetData(VkDeviceSize _size = 0, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
 	void releaseBufferCopy() override;
 	void invalidateBufferCopy(VkDeviceSize size = VK_WHOLE_SIZE);
+	// The staging buffer belongs to this object. Read it after submission completes.
+	VKBufferTrans* appendDownload(VKCommandList& commands, VkDeviceSize size);
 	void destroy(bool _bf = true, bool _mem = true) override;
 private:
 
@@ -161,6 +167,12 @@ protected:
 
 protected:
 	void* m_hostMapped = nullptr;
+};
+
+class VULKAN_LYJ_API VKBufferHostStorage : public VKBufferHost
+{
+public:
+	explicit VKBufferHostStorage(bool preferCached = false);
 };
 
 class VULKAN_LYJ_API VKBufferUniform : public VKBufferHost
@@ -227,6 +239,8 @@ public:
 	void resetData(VkDeviceSize _size = 0, VkQueue _queue = VK_NULL_HANDLE, VkFence _fence = nullptr) override;
 	void releaseBufferCopy() override;
 	void invalidateBufferCopy(VkDeviceSize size = VK_WHOLE_SIZE);
+	// The staging buffer belongs to this object. Read it after submission completes.
+	VKBufferTrans* appendDownload(VKCommandList& commands, VkDeviceSize size);
 	void destroy(bool _bf = true, bool _mem = true) override;
 protected:
 	static VkFormat getFormat(uint32_t _c, IMAGEVALUETYPE _imageValueType, BUFFERTYPE _type)

@@ -45,7 +45,16 @@ VKImp::~VKImp()
 	// buffers are released explicitly by their owning cache.
 }
 // 头文件里没有声明 inline，这里不能加，否则其它 TU 可能链接不到该符号
-void VKImp::setCmds(std::vector<VKCommandAbr*> _cmds) { m_cmds = std::move(_cmds); }
+void VKImp::setCmds(std::vector<VKCommandAbr*> _cmds)
+{
+	m_cmds = std::move(_cmds);
+	m_needBuild = true;
+}
+void VKImp::signalFence(VkQueue queue, VkFence fence)
+{
+	std::lock_guard<std::mutex> lock(queueSubmitMutex(queue));
+	VK_CHECK_RESULT(vkQueueSubmit(queue, 0, nullptr, fence));
+}
 void VKImp::run(VkQueue _queue, VkFence _fence, std::vector<VkSemaphore> _waitSemaphores, std::vector<VkSemaphore> _signalSemaphores,
 	const VkPipelineStageFlags* _waitStageMask)
 {
@@ -68,16 +77,18 @@ void VKImp::run(VkQueue _queue, VkFence _fence, std::vector<VkSemaphore> _waitSe
 		m_needBuild = false;
 	}
 	// 等待信号量时必须给 pWaitDstStageMask 一个合法值，否则是非法用法
-	static const VkPipelineStageFlags defaultWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	std::vector<VkPipelineStageFlags> defaultWaitStages;
+	if (!_waitStageMask && !_waitSemaphores.empty()) {
+		defaultWaitStages.assign(_waitSemaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		_waitStageMask = defaultWaitStages.data();
+	}
 	VkSubmitInfo submitInfo{};
 	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers = &m_commandBuffer;
 	submitInfo.waitSemaphoreCount = static_cast<uint32_t>(_waitSemaphores.size());
 	submitInfo.pWaitSemaphores = _waitSemaphores.empty() ? nullptr : _waitSemaphores.data();
-	submitInfo.pWaitDstStageMask = (submitInfo.waitSemaphoreCount > 0)
-		? (_waitStageMask != nullptr ? _waitStageMask : &defaultWaitStage)
-		: nullptr;
+	submitInfo.pWaitDstStageMask = _waitStageMask;
 	submitInfo.signalSemaphoreCount = static_cast<uint32_t>(_signalSemaphores.size());
 	submitInfo.pSignalSemaphores = _signalSemaphores.empty() ? nullptr : _signalSemaphores.data();
 	std::lock_guard<std::mutex> lock(queueSubmitMutex(_queue));
@@ -85,6 +96,8 @@ void VKImp::run(VkQueue _queue, VkFence _fence, std::vector<VkSemaphore> _waitSe
 }
 void VKImp::runAndWait(VkQueue _queue, VkFence _fence)
 {
+	if (_queue == VK_NULL_HANDLE)
+		return;
 	if (_fence != VK_NULL_HANDLE)
 	{
 		run(_queue, _fence);
@@ -144,6 +157,7 @@ VkResult VKImpPresent::present(VkQueue _queue,
 	presentInfo.swapchainCount = static_cast<uint32_t>(std::min(_swapChains.size(), _imageIndexs.size()));
 	presentInfo.pSwapchains = _swapChains.data();
 	presentInfo.pImageIndices = _imageIndexs.data();
+	std::lock_guard<std::mutex> lock(queueSubmitMutex(_queue));
 	return vkQueuePresentKHR(_queue, &presentInfo);
 }
 

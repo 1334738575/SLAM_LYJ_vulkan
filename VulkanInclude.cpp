@@ -37,6 +37,16 @@ VULKAN_LYJ_API ProVKCacheHandle initProjectorVKCache(ProVKHandle handle, unsigne
 	return cache;
 }
 
+VULKAN_LYJ_API bool setProjectorVKCamera(ProVKHandle handle, ProVKCacheHandle cacheHandle,
+	const float* camParams, int w, int h, CameraModel cameraModel)
+{
+	if (!handle || !cacheHandle)
+		return false;
+	auto* projector = static_cast<ProjectorVK*>(handle);
+	auto* cache = static_cast<ProjectorCacheVK*>(cacheHandle);
+	return projector->setCamera(*cache, camParams, w, h, cameraModel);
+}
+
 VULKAN_LYJ_API void releaseProjectorVKCache(ProVKCacheHandle cacheHandle)
 {
 	if (!cacheHandle)

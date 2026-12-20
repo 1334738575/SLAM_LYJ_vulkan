@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -207,6 +208,37 @@ int main()
     LYJ_VK::ProjectorCacheVK cache(static_cast<unsigned int>(mesh.vertices.size() / 3),
         static_cast<unsigned int>(mesh.faces.size() / 3), w, h);
 
+    float identity[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    auto visiblePoints = [&](LYJ_VK::ProjectorCacheVK& view, float nearDepth = 0.1f, float farDepth = 10.0f) {
+        std::array<char, 4> result{};
+        projector.project(view, identity, nullptr, nullptr, result.data(), nullptr, nearDepth, farDepth, 1.1f, 0.05f);
+        return result;
+    };
+    const auto reference = visiblePoints(cache);
+    if (std::count(reference.begin(), reference.end(), 1) == 0 || cache.fValidsBuffer->getSize() ||
+        cache.selectedIndBuffer->getSize() || !cache.pointMask_.empty() ||
+        !cache.depths_.empty() || !cache.fIds_.empty() || !cache.fValids_.empty())
+        throw std::runtime_error("unexpected visibility-only result or cache allocation");
+
+    if (visiblePoints(cache, 0.0f, 500.0f) != reference ||
+        visiblePoints(cache, 3.5f, 10.0f) != std::array<char, 4>{} ||
+        visiblePoints(cache, 0.0f, 2.0f) != std::array<char, 4>{})
+        throw std::runtime_error("incorrect visibility at the projection depth limits");
+
+    // Two views of the same mesh can use different cameras concurrently.
+    LYJ_VK::ProjectorCacheVK other(4, 4, w, h);
+    const float offscreen[] = { 260, 260, -1000, -1000, 0.03f, 0, 0, 0 };
+    if (!projector.setCamera(other, offscreen, w, h, LYJ_VK::CameraModel::Fisheye))
+        throw std::runtime_error("failed to change cache camera");
+    auto secondView = std::async(std::launch::async, [&] { return visiblePoints(other); });
+    if (visiblePoints(cache) != reference || secondView.get() != std::array<char, 4>{})
+        throw std::runtime_error("concurrent projections shared camera state");
+    const auto pipeline = other.graphDepth;
+    if (!projector.setCamera(other, camParams.data(), w, h) || other.graphDepth != pipeline ||
+        visiblePoints(other) != reference)
+        throw std::runtime_error("failed to reuse cache after restoring pinhole camera");
+    other.release();
+
     const ProjectResult noCull = runProject(projector, cache, mesh, w, h, 1.1f, "pyramid_no_normal_cull.pgm");
     const ProjectResult normalCull = runProject(projector, cache, mesh, w, h, 0.0f, "pyramid_normal_cull.pgm");
 
@@ -219,6 +251,35 @@ int main()
     std::cout << "outputs: " << (std::filesystem::path(VULKAN_LYJ_HOME_PATH) / "Output" / "pyramid_no_normal_cull.pgm").string()
               << ", " << (std::filesystem::path(VULKAN_LYJ_HOME_PATH) / "Output" / "pyramid_normal_cull.pgm").string()
               << std::endl;
+
+    // Reuse a recorded draw with different indices, then change its count and requested outputs.
+    std::vector<uint32_t> faceIds(w * h);
+    for (uint32_t face : { 0u, 1u }) {
+        std::vector<uint32_t> selected{ face, face, UINT_MAX };
+        projector.project(cache, identity, nullptr, faceIds.data(), nullptr, nullptr,
+            0.1f, 10.0f, 1.1f, 0.05f, &selected);
+        if (std::find(faceIds.begin(), faceIds.end(), face) == faceIds.end() ||
+            std::any_of(faceIds.begin(), faceIds.end(), [face](uint32_t id) { return id != UINT_MAX && id != face; }))
+            throw std::runtime_error("incorrect selected face ID");
+    }
+    std::vector<uint32_t> empty;
+    std::array<char, 4> visible{ 1, 1, 1, 1 };
+    projector.project(cache, identity, nullptr, faceIds.data(), nullptr, visible.data(),
+        0.1f, 10.0f, 1.1f, 0.05f, &empty);
+    if (std::any_of(faceIds.begin(), faceIds.end(), [](uint32_t id) { return id != UINT_MAX; }) ||
+        std::any_of(visible.begin(), visible.end(), [](char value) { return value != 0; }))
+        throw std::runtime_error("empty selection retained the previous frame");
+
+    std::vector<uint32_t> selectedPoints;
+    for (uint32_t id : { 0u, 1u, 2u, 3u }) {
+        selectedPoints.push_back(id);
+        projector.project(cache, identity, nullptr, nullptr, visible.data(), nullptr,
+            0.1f, 10.0f, 1.1f, 0.05f, nullptr, &selectedPoints);
+        if (std::count(visible.begin() + id + 1, visible.end(), 1) != 0)
+            throw std::runtime_error("unselected point reported as visible");
+    }
+    if (visible != reference)
+        throw std::runtime_error("growing selection lost visible points");
 
     cache.release();
     projector.release();

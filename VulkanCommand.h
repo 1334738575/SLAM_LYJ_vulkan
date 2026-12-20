@@ -34,6 +34,21 @@ protected:
 
 
 
+// Keep commands alive together when recording a reusable sequence.
+class VKCommandList : public VKCommandAbr
+{
+public:
+	void add(std::shared_ptr<VKCommandAbr> command) { commands.push_back(std::move(command)); }
+	void clear() { commands.clear(); }
+	void record(VkCommandBuffer buffer) override
+	{
+		for (const auto& command : commands)
+			command->record(buffer);
+	}
+private:
+	std::vector<std::shared_ptr<VKCommandAbr>> commands;
+};
+
 class VULKAN_LYJ_API VKCommandBufferBarrier : public VKCommandAbr
 {
 public:

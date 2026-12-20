@@ -18,6 +18,8 @@ public:
 
 	bool setBufferBinding(const int _binding, VKBufferAbr* _buffer, int _cnti = 0);
 	VkResult build();
+	// Call after resizing bound resources, then re-record the affected commands.
+	void updateDescriptorSets();
 	virtual void destroy();
 
 	//tmp
@@ -138,7 +140,7 @@ public:
 	~VKPipelineGraphics();
 
 	void setVertexBuffer(VKBufferAbr* _vertexBuffer, uint32_t _verCnt, ClassResolver& _classResolver);
-	void setIndexBuffer(VKBufferIndex* _indexBuffer, uint32_t _indexCnt);
+	void setIndexBuffer(VKBufferAbr* _indexBuffer, uint32_t _indexCnt);
 	void setImage(int _cnti, int _atti, std::shared_ptr<VKBufferImage>& _image);
 	void setDepthImage(std::shared_ptr<VKBufferImage>& _depthImage);
 	std::shared_ptr<VKBufferImage> getImage(int _cnti, int _atti);

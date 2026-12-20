@@ -1,6 +1,6 @@
 #version 450
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std140, set = 0, binding = 0) uniform MatcherParams {
     ivec4 sizes;
@@ -15,12 +15,12 @@ layout(std140, set = 0, binding = 0) uniform MatcherParams {
 } params;
 
 layout(std430, set = 0, binding = 1) readonly buffer Keypoints1 { float values[]; } keypoints1;
-layout(std430, set = 0, binding = 2) readonly buffer Descriptors1 { uint values[]; } descs1;
-layout(std430, set = 0, binding = 3) readonly buffer Descriptors2 { uint values[]; } descs2;
+layout(std430, set = 0, binding = 2) readonly buffer Descriptors1 { uvec4 values[]; } descs1;
+layout(std430, set = 0, binding = 3) readonly buffer Descriptors2 { uvec4 values[]; } descs2;
 layout(std430, set = 0, binding = 4) readonly buffer CameraPoints1 { float values[]; } pcs1;
 layout(std430, set = 0, binding = 5) readonly buffer CameraPoints2 { float values[]; } pcs2;
 layout(std430, set = 0, binding = 6) readonly buffer FeatureGrid { int values[]; } featureGrid;
-layout(std430, set = 0, binding = 7) readonly buffer FeatureGridSizes { int values[]; } featureGridSizes;
+layout(std430, set = 0, binding = 7) readonly buffer FeatureGridOffsets { int values[]; } featureGridOffsets;
 layout(std430, set = 0, binding = 8) writeonly buffer Matches { int values[]; } matches;
 
 vec3 point1(int index)
@@ -64,12 +64,11 @@ vec2 projectKeypoint(vec3 homogeneous)
 
 int descriptorDistance(int index1, int index2)
 {
-    int distance = 0;
-    int offset1 = index1 * 8;
-    int offset2 = index2 * 8;
-    for (int word = 0; word < 8; ++word)
-        distance += bitCount(descs1.values[offset1 + word] ^ descs2.values[offset2 + word]);
-    return distance;
+    int offset1 = index1 * 2;
+    int offset2 = index2 * 2;
+    ivec4 bits = bitCount(descs1.values[offset1] ^ descs2.values[offset2]);
+    bits += bitCount(descs1.values[offset1 + 1] ^ descs2.values[offset2 + 1]);
+    return bits.x + bits.y + bits.z + bits.w;
 }
 
 bool valid3DPair(int index1, int index2)
@@ -94,10 +93,10 @@ void testCell(int column, int row, int index1, inout int bestIndex,
     if (column < 0 || row < 0 || column >= activeWidth || row >= activeHeight)
         return;
     int cell = row * params.sizes.z + column;
-    int count = clamp(featureGridSizes.values[cell], 0, 128);
-    int begin = cell * 128;
-    for (int k = 0; k < count; ++k) {
-        int index2 = featureGrid.values[begin + k];
+    int begin = featureGridOffsets.values[cell];
+    int end = featureGridOffsets.values[cell + 1];
+    for (int k = begin; k < end; ++k) {
+        int index2 = featureGrid.values[k];
         if (index2 < 0 || index2 >= params.sizes.y || !valid3DPair(index1, index2))
             continue;
         int distance = descriptorDistance(index1, index2);

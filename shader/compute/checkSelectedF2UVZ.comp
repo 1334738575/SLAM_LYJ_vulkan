@@ -1,5 +1,5 @@
 #version 450
-layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) uniform UBO
 {
@@ -27,9 +27,6 @@ layout (binding = 0) uniform UBO
     uint padding;
 } ubo;
 
-layout(binding = 1) buffer Data {
-    float cuvds[];
-};
 layout(binding = 2) buffer Data3 {
     uint pValids[];
 };
@@ -46,18 +43,15 @@ layout(binding = 6) buffer Data7 {
     uint pointMask[];
 };
 
+bool selectedPoint(uint id)
+{
+    return (pointMask[id / 32u] & (1u << (id % 32u))) != 0u;
+}
+
 void main()
 {
-    uint ind = gl_GlobalInvocationID.x;
-    uint projectFSize = ubo.useFaceIds != 0 ? ubo.projectFSize : ubo.fSize;
-    uint projectFStep = ubo.useFaceIds != 0 ? ubo.projectFStep : ubo.fStep;
-    if (ind * projectFStep >= projectFSize)
-        return;
-
-    for (uint i = ind * projectFStep; i < (ind + 1) * projectFStep; ++i) {
-        if (i >= projectFSize)
-            return;
-
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < ubo.projectFSize; i += stride) {
         uint fi = ubo.useFaceIds != 0 ? faceIds[i] : i;
         if (fi >= ubo.fSize)
             continue;
@@ -65,7 +59,7 @@ void main()
         uint p0 = faces[fi * 3 + 0];
         uint p1 = faces[fi * 3 + 1];
         uint p2 = faces[fi * 3 + 2];
-        if (ubo.usePointIds != 0 && (pointMask[p0] == 0 || pointMask[p1] == 0 || pointMask[p2] == 0))
+        if (ubo.usePointIds != 0 && (!selectedPoint(p0) || !selectedPoint(p1) || !selectedPoint(p2)))
             continue;
         if (pValids[p0] == 1 || pValids[p1] == 1 || pValids[p2] == 1)
             fValids[fi] = 1;

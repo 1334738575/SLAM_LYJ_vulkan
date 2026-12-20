@@ -15,6 +15,7 @@
 NSP_VULKAN_LYJ_BEGIN
 
 class ORBMatcherVK;
+class MatcherDispatch;
 
 class VULKAN_LYJ_API GridVK
 {
@@ -36,8 +37,8 @@ private:
 	unsigned int queueIndex_ = 0;
 	VkQueue queue_ = VK_NULL_HANDLE;
 	bool uploaded_ = false;
-	std::shared_ptr<VKBufferCompute> cellDatasBuffer_;
-	std::shared_ptr<VKBufferCompute> cellOffsetsBuffer_;
+	std::shared_ptr<VKBufferDevice> cellDatasBuffer_;
+	std::shared_ptr<VKBufferDevice> cellOffsetsBuffer_;
 };
 
 class VULKAN_LYJ_API ORBMatcherCacheVK
@@ -84,23 +85,23 @@ private:
 	std::array<float, 12> Twc2_{};
 
 	std::shared_ptr<VKBufferUniform> paramsBuffer_;
-	std::shared_ptr<VKBufferCompute> kps1Buffer_;
-	std::shared_ptr<VKBufferCompute> descs1Buffer_;
-	std::shared_ptr<VKBufferCompute> descs2Buffer_;
-	std::shared_ptr<VKBufferCompute> Pcs1Buffer_;
-	std::shared_ptr<VKBufferCompute> Pcs2Buffer_;
-	std::shared_ptr<VKBufferCompute> Pws1Buffer_;
-	std::shared_ptr<VKBufferCompute> featureGrid2Buffer_;
-	std::shared_ptr<VKBufferCompute> featureGrid2SizesBuffer_;
-	std::shared_ptr<VKBufferCompute> match2to1Buffer_;
+	std::shared_ptr<VKBufferDevice> kps1Buffer_;
+	std::shared_ptr<VKBufferDevice> descs1Buffer_;
+	std::shared_ptr<VKBufferDevice> descs2Buffer_;
+	std::shared_ptr<VKBufferDevice> Pcs1Buffer_;
+	std::shared_ptr<VKBufferDevice> Pcs2Buffer_;
+	std::shared_ptr<VKBufferDevice> Pws1Buffer_;
+	std::shared_ptr<VKBufferDevice> featureGrid2Buffer_;
+	std::shared_ptr<VKBufferDevice> featureGrid2OffsetsBuffer_;
+	std::shared_ptr<VKBufferHostStorage> match2to1Buffer_;
 
 	std::shared_ptr<VKPipelineCompute> matchBFPipeline_;
 	std::shared_ptr<VKPipelineCompute> matchFPipeline_;
 	std::shared_ptr<VKPipelineCompute> matchProPipeline_;
-	std::shared_ptr<VKImp> matchBFImp_;
-	std::shared_ptr<VKImp> matchFImp_;
-	std::shared_ptr<VKImp> matchProImp_;
-	GridVK* boundGrid_ = nullptr;
+	std::shared_ptr<MatcherDispatch> matchBFImp_;
+	std::shared_ptr<MatcherDispatch> matchFImp_;
+	std::shared_ptr<MatcherDispatch> matchProImp_;
+	std::weak_ptr<VKBufferDevice> boundGridData_;
 };
 
 NSP_VULKAN_LYJ_END

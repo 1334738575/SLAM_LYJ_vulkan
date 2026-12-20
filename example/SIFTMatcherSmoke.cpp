@@ -87,6 +87,25 @@ int main()
 		return 1;
 	}
 
+	// Grow a cached dispatch past its first workgroup, then shrink it again.
+	std::array<float, 65 * VKSIFTDESCSIZE> queries{};
+	queries[64 * VKSIFTDESCSIZE + 2] = 1.0f;
+	std::array<short, 65> matches{};
+	cache.upload1(65, queries.data(), false);
+	LYJ_VK::matchBFVK(matcher, cache, matches.data(), nullptr, 0.7f, 0.8f, 0);
+	if (matches.back() != 1 || matches.front() != -1) {
+		std::cerr << "unexpected result after growing query count" << std::endl;
+		LYJ_VK::releaseSIFTMatcherVK(matcher);
+		return 1;
+	}
+	cache.upload1(2, duplicateQueries.data());
+	LYJ_VK::matchBFVK(matcher, cache, duplicateForward, nullptr, 0.7f, 0.8f, 1);
+	if (duplicateForward[0] != 0 || duplicateForward[1] != -1) {
+		std::cerr << "unexpected result after shrinking query count" << std::endl;
+		LYJ_VK::releaseSIFTMatcherVK(matcher);
+		return 1;
+	}
+
 	LYJ_VK::releaseSIFTMatcherVK(matcher);
 	std::cout << "descriptor-only Vulkan SIFT matcher test passed" << std::endl;
 	return 0;

@@ -1,6 +1,41 @@
 #include "VulkanCommon.h"
 
+#include <filesystem>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+#else
+#include <dlfcn.h>
+#endif
+
 NSP_VULKAN_LYJ_BEGIN
+
+std::string shaderDirectory()
+{
+#ifdef _WIN32
+    // Installed builds carry the shaders next to Vulkan_LYJ.dll.
+    wchar_t filename[32768];
+    const DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), filename, 32768);
+    if (length && length < 32768) {
+        const auto shaders = std::filesystem::path(filename).parent_path() / "shader";
+        if (std::filesystem::is_directory(shaders))
+            return shaders.string();
+    }
+#else
+    static const int moduleAnchor = 0;
+    Dl_info info{};
+    if (dladdr(&moduleAnchor, &info) && info.dli_fname) {
+        const auto dir = std::filesystem::absolute(info.dli_fname).parent_path();
+        const auto shaders = dir.parent_path() / "bin" / "shader";
+        if (std::filesystem::is_directory(shaders))
+            return shaders.string();
+    }
+#endif
+    return std::string(VULKAN_LYJ_HOME_PATH) + "/shader";
+}
 
 
 VKInstance::VKInstance()
@@ -17,6 +52,13 @@ bool VKInstance::isInited() {
 }
 VkResult VKInstance::init(bool _bGlfw, GLFWwindow* _windows, bool _bValid)
 {
+	static std::mutex initMutex;
+	std::lock_guard<std::mutex> lock(initMutex);
+	if (m_init) {
+		if (_bGlfw && (!m_bGlfw || (_windows && _windows != m_windows)))
+			return VK_ERROR_INITIALIZATION_FAILED;
+		return VK_SUCCESS;
+	}
 	VkResult ret = VK_SUCCESS;
 	m_init = false;
 	m_bGlfw = _bGlfw;
@@ -33,33 +75,27 @@ VkResult VKInstance::init(bool _bGlfw, GLFWwindow* _windows, bool _bValid)
 		m_windows = glfwCreateWindow(_w, _h, "Vulkan", nullptr, nullptr);
 		};
 	if (m_bGlfw) {
-		if (_windows == nullptr)
+		if (_windows == nullptr) {
 			funcCreateWinows(m_width, m_height);
+			if (!m_windows) {
+				glfwTerminate();
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+			m_ownsWindow = true;
+		}
 		else
 			m_windows = _windows;
 	}
 
 	ret = createInstance();
+	if (ret == VK_SUCCESS)
+		ret = createPhysicalDevice();
+	if (ret == VK_SUCCESS)
+		ret = createDeviceAndQueue();
+	if (ret == VK_SUCCESS)
+		ret = createCommandPool();
 	if (ret != VK_SUCCESS) {
-		m_init = false;
-		return ret;
-	}
-
-	ret = createPhysicalDevice();
-	if (ret != VK_SUCCESS) {
-		m_init = false;
-		return ret;
-	}
-
-	ret = createDeviceAndQueue();
-	if (ret != VK_SUCCESS) {
-		m_init = false;
-		return ret;
-	}
-
-	ret = createCommandPool();
-	if (ret != VK_SUCCESS) {
-		m_init = false;
+		clean();
 		return ret;
 	}
 
@@ -98,11 +134,12 @@ void VKInstance::clean()
 		vkDestroyInstance(m_instance, nullptr);
 		m_instance = VK_NULL_HANDLE;
 	}
-	if (m_bGlfw && m_windows != nullptr) {
+	if (m_ownsWindow && m_windows) {
 		glfwDestroyWindow(m_windows);
-		m_windows = nullptr;
 		glfwTerminate();
 	}
+	m_ownsWindow = false;
+	m_windows = nullptr;
 	m_physicalDevice = VK_NULL_HANDLE;
 	m_init = false;
 }
@@ -141,7 +178,7 @@ uint32_t VKInstance::getMemoryTypeIndex(uint32_t _typeBits, VkMemoryPropertyFlag
 				return i;
 		_typeBits >>= 1;
 	}
-	return 0;
+	return UINT32_MAX;
 }
 VkResult VKInstance::createInstance()
 {
@@ -174,9 +211,9 @@ VkResult VKInstance::createInstance()
 	vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
 	if (extCount > 0)
 	{
-		std::vector<VkExtensionProperties> extensions(extCount);
-		if (vkEnumerateInstanceExtensionProperties(nullptr, &extCount, &extensions.front()) == VK_SUCCESS)
-			for (VkExtensionProperties& extension : extensions)
+		m_instanceExtensions.resize(extCount);
+		if (vkEnumerateInstanceExtensionProperties(nullptr, &extCount, m_instanceExtensions.data()) == VK_SUCCESS)
+			for (const auto& extension : m_instanceExtensions)
 				m_supportInstanceExtensions.push_back(extension.extensionName);
 	}
 	auto isSupported = [&](const char* _ext) {
@@ -197,7 +234,7 @@ VkResult VKInstance::createInstance()
 	const bool debugUtilsAvailable = isSupported(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	if (m_bValid && !debugUtilsAvailable)
 		std::cerr << "VK_EXT_debug_utils is not present, validation layer output is disabled\n";
-	if (debugUtilsAvailable) {
+	if (m_bValid && debugUtilsAvailable) {
 		m_enableInstanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	}
 	if (m_enableInstanceExtensions.size() > 0) {
@@ -205,26 +242,25 @@ VkResult VKInstance::createInstance()
 		createInfo.ppEnabledExtensionNames = m_enableInstanceExtensions.data();
 	}
 
-	std::vector<const char*> enableLayers = { "VK_LAYER_KHRONOS_validation" };
+	VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
+	const char* validationLayer = "VK_LAYER_KHRONOS_validation";
 	if (m_bValid) {
 		uint32_t instanceLayerCount;
 		vkEnumerateInstanceLayerProperties(&instanceLayerCount, nullptr);
-		std::vector<VkLayerProperties> instanceLayerProperties(instanceLayerCount);
-		vkEnumerateInstanceLayerProperties(&instanceLayerCount, instanceLayerProperties.data());
-		bool validationLayerPresent = false;
-		for (VkLayerProperties& layer : instanceLayerProperties) {
+		m_layers.resize(instanceLayerCount);
+		vkEnumerateInstanceLayerProperties(&instanceLayerCount, m_layers.data());
+		for (const auto& layer : m_layers) {
 			m_supportLayers.push_back(layer.layerName);
-			if (strcmp(layer.layerName, enableLayers[0]) == 0) {
-				validationLayerPresent = true;
-				break;
-			}
+			if (strcmp(layer.layerName, validationLayer) == 0)
+				m_enableLayers.push_back(validationLayer);
 		}
-		if (validationLayerPresent) {
-			createInfo.ppEnabledLayerNames = &enableLayers[0];
-			createInfo.enabledLayerCount = 1;
-			VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
-			populateDebugMessengerCreateInfo(debugCreateInfo);
-			createInfo.pNext = (VkDebugUtilsMessengerCreateInfoEXT*)&debugCreateInfo;
+		if (!m_enableLayers.empty()) {
+			createInfo.ppEnabledLayerNames = m_enableLayers.data();
+			createInfo.enabledLayerCount = static_cast<uint32_t>(m_enableLayers.size());
+			if (debugUtilsAvailable) {
+				populateDebugMessengerCreateInfo(debugCreateInfo);
+				createInfo.pNext = &debugCreateInfo;
+			}
 		}
 		else {
 			std::cerr << "Validation layer VK_LAYER_KHRONOS_validation not present, validation is disabled";
@@ -276,7 +312,12 @@ VkResult VKInstance::createPhysicalDevice()
 				if (presentSupport)
 					queueIndices.presentFamily = i;
 			}
-			if (queueIndices.isCompleteGraphic() && queueIndices.isCompleteCompute() &&
+			const VkQueueFlags combined = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+			if ((queueFamily.queueFlags & combined) == combined && queueIndices.graphicsFamily != queueIndices.computeFamily) {
+				queueIndices.graphicsFamily = i;
+				queueIndices.computeFamily = i;
+			}
+			if (queueIndices.isCompleteGraphic() && queueIndices.graphicsFamily == queueIndices.computeFamily &&
 				(!surface || queueIndices.isCompletePresent()))
 				break;
 		}
@@ -303,7 +344,7 @@ VkResult VKInstance::createPhysicalDevice()
 	{
 		QueueFamilyIndices indices;
 		std::vector<VkQueueFamilyProperties> queueFamilies;
-		std::vector<const char*> supportExtensions;
+		std::vector<VkExtensionProperties> supportExtensions;
 		SwapChainSupportDetails details;
 		VkPhysicalDeviceMemoryProperties memProperties{};
 		VkPhysicalDeviceFeatures devFeature{};
@@ -346,8 +387,7 @@ VkResult VKInstance::createPhysicalDevice()
 		candidate.memProperties = memProperties;
 		candidate.devFeature = devFeature;
 		candidate.devProperties = devProperties;
-		for (const auto& extension : availableExtensions)
-			candidate.supportExtensions.push_back(extension.extensionName);
+		candidate.supportExtensions = std::move(availableExtensions);
 		int score = 0;
 		if (devProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
 			score += 1000;
@@ -390,7 +430,9 @@ VkResult VKInstance::createPhysicalDevice()
 		return VK_ERROR_INITIALIZATION_FAILED;
 	m_queueFamilies = std::move(bestCandidate.queueFamilies);
 	m_queueIndices = bestCandidate.indices;
-	m_supportDeviceExtensions = std::move(bestCandidate.supportExtensions);
+	m_deviceExtensions = std::move(bestCandidate.supportExtensions);
+	for (const auto& extension : m_deviceExtensions)
+		m_supportDeviceExtensions.push_back(extension.extensionName);
 	m_details = std::move(bestCandidate.details);
 	m_memProperties = bestCandidate.memProperties;
 	m_devFeature = bestCandidate.devFeature;

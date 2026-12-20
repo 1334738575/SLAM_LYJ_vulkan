@@ -12,6 +12,7 @@
 NSP_VULKAN_LYJ_BEGIN
 
 class SIFTMatcherVK;
+class MatcherDispatch;
 
 class VULKAN_LYJ_API SIFTMatcherCacheVK
 {
@@ -47,13 +48,13 @@ private:
 	std::array<float, 12> Twc2_{};
 
 	std::shared_ptr<VKBufferUniform> paramsBuffer_;
-	std::shared_ptr<VKBufferCompute> descs1Buffer_;
-	std::shared_ptr<VKBufferCompute> descs2Buffer_;
-	std::shared_ptr<VKBufferCompute> Pcs1Buffer_;
-	std::shared_ptr<VKBufferCompute> Pcs2Buffer_;
-	std::shared_ptr<VKBufferCompute> match2to1Buffer_;
+	std::shared_ptr<VKBufferDevice> descs1Buffer_;
+	std::shared_ptr<VKBufferDevice> descs2Buffer_;
+	std::shared_ptr<VKBufferDevice> Pcs1Buffer_;
+	std::shared_ptr<VKBufferDevice> Pcs2Buffer_;
+	std::shared_ptr<VKBufferHostStorage> match2to1Buffer_;
 	std::shared_ptr<VKPipelineCompute> matchBFPipeline_;
-	std::shared_ptr<VKImp> matchBFImp_;
+	std::shared_ptr<MatcherDispatch> matchBFImp_;
 };
 
 NSP_VULKAN_LYJ_END

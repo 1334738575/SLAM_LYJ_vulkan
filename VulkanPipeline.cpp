@@ -171,6 +171,16 @@ void VKPipelineAbr::createVKDescriptorSets()
 		descriptorSetAllocateInfo.descriptorSetCount = 1;
 		descriptorSetAllocateInfo.pSetLayouts = &m_descriptorSetLayout;
 		VK_CHECK_RESULT(vkAllocateDescriptorSets(m_device, &descriptorSetAllocateInfo, &m_descriptorSets[di]));
+	}
+	updateDescriptorSets();
+}
+
+void VKPipelineAbr::updateDescriptorSets()
+{
+	if (!m_descriptorPool || m_descriptorSets.size() < static_cast<size_t>(m_cnt))
+		return;
+	for (int di = 0; di < m_cnt; ++di)
+	{
 		const int descCnt = static_cast<int>(m_buffers[di].size());
 		std::vector<VkWriteDescriptorSet> writeDescriptorSets(descCnt);
 		for (int i = 0; i < descCnt; ++i)
@@ -308,7 +318,7 @@ void VKPipelineGraphics::setVertexBuffer(VKBufferAbr* _vertexBuffer, uint32_t _v
 	m_vertexCount = _verCnt;
 	m_classResolver = _classResolver;
 }
-void VKPipelineGraphics::setIndexBuffer(VKBufferIndex* _indexBuffer, uint32_t _indexCnt)
+void VKPipelineGraphics::setIndexBuffer(VKBufferAbr* _indexBuffer, uint32_t _indexCnt)
 {
 	m_indexBuffer = _indexBuffer;
 	m_indexCount = _indexCnt;

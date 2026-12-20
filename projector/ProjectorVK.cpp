@@ -20,162 +20,214 @@ namespace {
     uint32_t getAvailableProjectorQueueCount()
     {
         auto* lyjVK = GetLYJVKInstance();
-        const uint32_t computeCount = static_cast<uint32_t>(lyjVK->m_computeQueues.size());
-        const uint32_t graphicCount = static_cast<uint32_t>(lyjVK->m_graphicQueues.size());
-        if (computeCount == 0 || graphicCount == 0)
+        if (lyjVK->m_queueIndices.graphicsFamily != lyjVK->m_queueIndices.computeFamily)
             return 0;
-        return std::min(computeCount, graphicCount);
+        return static_cast<uint32_t>(lyjVK->m_graphicQueues.size());
     }
 
-    void buildProjectorCache(ProjectorVK& projector, ProjectorCacheVK& cache)
+    void setDispatchSize(VKPipelineCompute& pipeline, uint32_t count)
     {
-        static std::string vulkanHomePath(VULKAN_LYJ_HOME_PATH);
-        static std::string shaderPath = vulkanHomePath + "/shader/";
+        constexpr uint32_t localSize = ProjectorCacheVK::kernel_;
+        // The shaders use a grid-stride loop for meshes larger than one dispatch.
+        constexpr uint32_t maxInvocations = 65535 * localSize;
+        pipeline.setRunKernel(std::min(count, maxInvocations), 1, 1, localSize, 1, 1);
+    }
 
+    void setCameraParameters(UBOProjectCompute& compute, UBOProjectGraph& graph,
+        const float* camera, int w, int h, CameraModel model)
+    {
+        compute.w = w;
+        compute.h = h;
+        compute.dStep = (compute.w * compute.h) / ProjectorCacheVK::kernel_;
+        compute.fx = camera[0];
+        compute.fy = camera[1];
+        compute.cx = camera[2];
+        compute.cy = camera[3];
+        compute.cameraModel = static_cast<uint32_t>(model);
+        if (model == CameraModel::Fisheye)
+            std::copy_n(camera + 4, 4, compute.distortion);
+        else
+            std::fill_n(compute.distortion, 4, 0.0f);
+        graph.halfW = w / 2.0f;
+        graph.halfH = h / 2.0f;
+    }
+
+    void buildProjectorCache(ProjectorVK& projector, ProjectorCacheVK& cache, int w, int h)
+    {
         if (cache.PSize_ != projector.PSize || cache.fSize_ != projector.fSize ||
-            cache.w_ != projector.w_ || cache.h_ != projector.h_ || !cache.TBuffer) {
-            cache.init(projector.PSize, projector.fSize, projector.w_, projector.h_, cache.queueIndex_);
+            cache.w_ != w || cache.h_ != h || !cache.TBuffer ||
+            (cache.built_ && cache.boundVertices.lock() != projector.PwsBuffer)) {
+            cache.init(projector.PSize, projector.fSize, w, h, cache.queueIndex_);
         }
+        if (cache.built_)
+            return;
 
         cache.uboComCPU_ = projector.uboComCPU_;
         cache.uboGraphCPU_ = projector.uboGraphCPU_;
-        cache.uboCom->upload(sizeof(LYJ_VK::UBOProjectCompute), &cache.uboComCPU_, cache.queue);
-        cache.uboGraph->upload(sizeof(LYJ_VK::UBOProjectGraph), &cache.uboGraphCPU_, cache.queue);
+        cache.uboCom->resize(sizeof(UBOProjectCompute));
+        cache.uboGraph->resize(sizeof(UBOProjectGraph));
 
         LYJ_VK::ClassResolver classResolver;
         classResolver.addBindingDescriptor(0, 3 * sizeof(float));
         classResolver.addAttributeDescriptor(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
 
-        cache.comTransV.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/transformProjectV.comp.spv"));
+        cache.comTransV.reset(new LYJ_VK::VKPipelineCompute(shaderDirectory() + "/compute/transformProjectV.comp.spv"));
         cache.comTransV->setBufferBinding(0, cache.uboCom.get());
         cache.comTransV->setBufferBinding(1, projector.PwsBuffer.get());
         cache.comTransV->setBufferBinding(2, cache.uvPsBuffer.get());
         cache.comTransV->setBufferBinding(3, cache.TBuffer.get());
-        cache.comTransV->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
+        setDispatchSize(*cache.comTransV, projector.PSize);
         VK_CHECK_RESULT(cache.comTransV->build());
-        cache.impTransV.reset(new LYJ_VK::VKImp(0));
-        cache.impTransV->setCmds({ cache.comTransV.get() });
 
-        cache.comTransF.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/transformProjectF.comp.spv"));
-        cache.comTransF->setBufferBinding(0, cache.uboCom.get());
-        cache.comTransF->setBufferBinding(1, projector.fcwsBuffer.get());
-        cache.comTransF->setBufferBinding(2, cache.uvfcsBuffer.get());
-        cache.comTransF->setBufferBinding(3, cache.TBuffer.get());
-        cache.comTransF->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
-        VK_CHECK_RESULT(cache.comTransF->build());
-        cache.impTransF.reset(new LYJ_VK::VKImp(0));
-        cache.impTransF->setCmds({ cache.comTransF.get() });
-
-        cache.comTransN.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/transformN.comp.spv"));
+        cache.comTransN.reset(new LYJ_VK::VKPipelineCompute(shaderDirectory() + "/compute/transformN.comp.spv"));
         cache.comTransN->setBufferBinding(0, cache.uboCom.get());
         cache.comTransN->setBufferBinding(1, projector.fnsBuffer.get());
         cache.comTransN->setBufferBinding(2, cache.fncsBuffer.get());
         cache.comTransN->setBufferBinding(3, cache.TBuffer.get());
-        cache.comTransN->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
+        setDispatchSize(*cache.comTransN, projector.fSize);
         VK_CHECK_RESULT(cache.comTransN->build());
-        cache.impTransN.reset(new LYJ_VK::VKImp(0));
-        cache.impTransN->setCmds({ cache.comTransN.get() });
 
-        std::shared_ptr<LYJ_VK::VKCommandBufferBarrier> cmdBarrierUVZToVertex;
-        cmdBarrierUVZToVertex.reset(new LYJ_VK::VKCommandBufferBarrier({ cache.uvPsBuffer->getBuffer(), cache.fncsBuffer->getBuffer() },
-            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
-        cache.cmdBars.push_back(cmdBarrierUVZToVertex);
-        cache.impTransUVZ.reset(new LYJ_VK::VKImp(0));
-        cache.impTransUVZ->setCmds({ cmdBarrierUVZToVertex.get() });
-
-        cache.graphDepth.reset(new LYJ_VK::VKPipelineGraphics(shaderPath + "/texture/depths.vert.spv", shaderPath + "/texture/depths.frag.spv", 1));
+        cache.graphDepth.reset(new LYJ_VK::VKPipelineGraphics(shaderDirectory() + "/texture/depths.vert.spv", shaderDirectory() + "/texture/depths.frag.spv", 1));
         cache.graphDepth->setBufferBinding(0, cache.uboGraph.get());
         cache.graphDepth->setBufferBinding(1, cache.fncsBuffer.get());
         cache.graphDepth->setBufferBinding(2, cache.selectedFaceIdsBuffer.get());
         cache.graphDepth->setBufferBinding(3, projector.fsBuffer.get());
         cache.graphDepth->setBufferBinding(4, cache.pointMaskBuffer.get());
         cache.graphDepth->setVertexBuffer(cache.uvPsBuffer.get(), projector.PSize, classResolver);
-        cache.graphDepth->setIndexBuffer(projector.indBuffer.get(), projector.fSize * 3);
+        cache.graphDepth->setIndexBuffer(projector.fsBuffer.get(), projector.fSize * 3);
         cache.graphDepth->setImage(0, 0, cache.fIdsImgBuffer);
         cache.graphDepth->setDepthImage(cache.depthsImgBuffer);
         VK_CHECK_RESULT(cache.graphDepth->build());
-        cache.impDepths.reset(new LYJ_VK::VKImp(0));
-        cache.impDepths->setCmds({ cache.graphDepth.get() });
 
         auto depthImage = cache.graphDepth->getDepthImage();
         depthImage->getImageInfo()->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        std::shared_ptr<LYJ_VK::VKCommandImageBarrier> cmdDepthToShaderRead;
-        cmdDepthToShaderRead.reset(new LYJ_VK::VKCommandImageBarrier({ depthImage->getImage() },
-            { depthImage->getSubresource() },
+
+        cache.submission = std::make_shared<VKImp>(0);
+        cache.boundVertices = projector.PwsBuffer;
+        cache.built_ = true;
+    }
+
+    enum ProjectOutput : uint32_t {
+        Depth = 1, FaceIds = 2, VisiblePoints = 4, VisibleFaces = 8
+    };
+
+    void ensureVisibilityPipelines(ProjectorVK& projector, ProjectorCacheVK& cache, bool selected, bool checkFaces)
+    {
+        auto& points = selected ? cache.comCheckSelectedV : cache.comCheckV;
+        if (!points) {
+            cache.PValidsBuffer->resize(cache.PValidsBufferSize);
+            if (!cache.PValidsBuffer->getBuffer())
+                throw std::bad_alloc();
+            const char* shader = selected ? "checkSelectedV2UVZ.comp.spv" : "checkV2UVZ.comp.spv";
+            points = std::make_shared<VKPipelineCompute>(shaderDirectory() + "/compute/" + shader);
+            points->setBufferBinding(0, cache.uboCom.get());
+            points->setBufferBinding(1, cache.uvPsBuffer.get());
+            points->setBufferBinding(2, cache.depthsImgBuffer.get());
+            points->setBufferBinding(3, cache.PValidsBuffer.get());
+            if (selected) {
+                points->setBufferBinding(4, projector.fsBuffer.get());
+                points->setBufferBinding(5, cache.selectedFaceIdsBuffer.get());
+                points->setBufferBinding(6, cache.selectedPointIdsBuffer.get());
+            }
+            VK_CHECK_RESULT(points->build());
+        }
+
+        auto& faces = selected ? cache.comCheckSelectedF : cache.comCheckF;
+        if (checkFaces && !faces) {
+            cache.fValidsBuffer->resize(cache.fValidsBufferSize);
+            if (!cache.fValidsBuffer->getBuffer())
+                throw std::bad_alloc();
+            const char* shader = selected ? "checkSelectedF2UVZ.comp.spv" : "checkF2UVZ.comp.spv";
+            faces = std::make_shared<VKPipelineCompute>(shaderDirectory() + "/compute/" + shader);
+            faces->setBufferBinding(0, cache.uboCom.get());
+            faces->setBufferBinding(2, cache.PValidsBuffer.get());
+            faces->setBufferBinding(3, projector.fsBuffer.get());
+            faces->setBufferBinding(4, cache.fValidsBuffer.get());
+            if (selected)
+                faces->setBufferBinding(5, cache.selectedFaceIdsBuffer.get());
+            faces->setBufferBinding(selected ? 6 : 5, cache.pointMaskBuffer.get());
+            VK_CHECK_RESULT(faces->build());
+        }
+    }
+
+    void prepareCommands(ProjectorVK& projector, ProjectorCacheVK& cache, uint32_t outputs)
+    {
+        const auto& params = cache.uboComCPU_;
+        const bool useFaceIds = params.useFaceIds != 0;
+        const bool usePointIds = params.usePointIds != 0;
+        const bool selected = useFaceIds || usePointIds;
+        const bool checkVisibility = (outputs & (VisiblePoints | VisibleFaces)) != 0;
+        const bool checkFaces = (outputs & VisibleFaces) != 0;
+        const uint32_t indexCount = params.projectFSize * 3;
+        const uint32_t pointCount = useFaceIds && !usePointIds ? params.projectFSize : params.projectPSize;
+        if (cache.recordedOutputs == outputs && cache.recordedIndexCount == indexCount &&
+            cache.recordedPointCount == pointCount && cache.recordedFaceSelection == useFaceIds &&
+            cache.recordedPointSelection == usePointIds)
+            return;
+
+        cache.recordedOutputs = 0;
+        auto& commands = cache.commands;
+        commands.clear();
+        if (checkVisibility) {
+            ensureVisibilityPipelines(projector, cache, selected, checkFaces);
+            commands.add(std::make_shared<VKCommandFiller>(cache.PValidsBuffer->getBuffer(), cache.PValidsBufferSize));
+            if (checkFaces)
+                commands.add(std::make_shared<VKCommandFiller>(cache.fValidsBuffer->getBuffer(), cache.fValidsBufferSize));
+        }
+        commands.add(cache.comTransV);
+        commands.add(cache.comTransN);
+        commands.add(std::make_shared<VKCommandBufferBarrier>(
+            std::vector<VkBuffer>{ cache.uvPsBuffer->getBuffer(), cache.fncsBuffer->getBuffer() },
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+        commands.add(cache.graphDepth);
+        const auto& depth = cache.depthsImgBuffer;
+        commands.add(std::make_shared<VKCommandImageBarrier>(
+            std::vector<VkImage>{ depth->getImage() }, std::vector<VkImageSubresourceRange>{ depth->getSubresource() },
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
-        cache.cmdBars.push_back(cmdDepthToShaderRead);
-        cache.impDepthToShaderRead.reset(new LYJ_VK::VKImp(0));
-        cache.impDepthToShaderRead->setCmds({ cmdDepthToShaderRead.get() });
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
 
-        cache.comCheckV.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/checkV2UVZ.comp.spv"));
-        cache.comCheckV->setBufferBinding(0, cache.uboCom.get());
-        cache.comCheckV->setBufferBinding(1, cache.uvPsBuffer.get());
-        cache.comCheckV->setBufferBinding(2, depthImage.get());
-        cache.comCheckV->setBufferBinding(3, cache.PValidsBuffer.get());
-        cache.comCheckV->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
-        VK_CHECK_RESULT(cache.comCheckV->build());
-        cache.impCheckV.reset(new LYJ_VK::VKImp(0));
-        cache.impCheckV->setCmds({ cache.comCheckV.get() });
+        if (checkVisibility) {
+            commands.add(std::make_shared<VKCommandMemoryBarrier>(
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+            const auto& points = selected ? cache.comCheckSelectedV : cache.comCheckV;
+            setDispatchSize(*points, pointCount);
+            commands.add(points);
+            if (checkFaces) {
+                commands.add(std::make_shared<VKCommandBufferBarrier>(
+                    std::vector<VkBuffer>{ cache.PValidsBuffer->getBuffer() },
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+                const auto& faces = selected ? cache.comCheckSelectedF : cache.comCheckF;
+                setDispatchSize(*faces, params.projectFSize);
+                commands.add(faces);
+            }
+        }
 
-        cache.comCheckF.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/checkF2UVZ.comp.spv"));
-        cache.comCheckF->setBufferBinding(0, cache.uboCom.get());
-        cache.comCheckF->setBufferBinding(1, cache.uvfcsBuffer.get());
-        cache.comCheckF->setBufferBinding(2, cache.PValidsBuffer.get());
-        cache.comCheckF->setBufferBinding(3, projector.fsBuffer.get());
-        cache.comCheckF->setBufferBinding(4, cache.fValidsBuffer.get());
-        cache.comCheckF->setBufferBinding(5, cache.pointMaskBuffer.get());
-        cache.comCheckF->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
-        VK_CHECK_RESULT(cache.comCheckF->build());
-        std::shared_ptr<LYJ_VK::VKCommandBufferBarrier> cmdBarrierCheckF;
-        cmdBarrierCheckF.reset(new LYJ_VK::VKCommandBufferBarrier({ cache.uvfcsBuffer->getBuffer(), cache.PValidsBuffer->getBuffer() },
-            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
-        cache.cmdBars.push_back(cmdBarrierCheckF);
-        cache.impCheckF.reset(new LYJ_VK::VKImp(0));
-        cache.impCheckF->setCmds({ cmdBarrierCheckF.get(), cache.comCheckF.get() });
+        const size_t pixelCount = static_cast<size_t>(cache.w_) * cache.h_;
+        if (outputs & Depth)
+            cache.depths_.resize(pixelCount);
+        if (outputs & FaceIds)
+            cache.fIds_.resize(pixelCount);
+        if (outputs & VisiblePoints)
+            cache.PValids_.resize(cache.PSize_);
+        if (checkFaces)
+            cache.fValids_.resize(cache.fSize_);
 
-        cache.comCheckSelectedV.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/checkSelectedV2UVZ.comp.spv"));
-        cache.comCheckSelectedV->setBufferBinding(0, cache.uboCom.get());
-        cache.comCheckSelectedV->setBufferBinding(1, cache.uvPsBuffer.get());
-        cache.comCheckSelectedV->setBufferBinding(2, depthImage.get());
-        cache.comCheckSelectedV->setBufferBinding(3, cache.PValidsBuffer.get());
-        cache.comCheckSelectedV->setBufferBinding(4, projector.fsBuffer.get());
-        cache.comCheckSelectedV->setBufferBinding(5, cache.selectedFaceIdsBuffer.get());
-        cache.comCheckSelectedV->setBufferBinding(6, cache.selectedPointIdsBuffer.get());
-        cache.comCheckSelectedV->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
-        VK_CHECK_RESULT(cache.comCheckSelectedV->build());
-        cache.impCheckSelectedV.reset(new LYJ_VK::VKImp(0));
-        cache.impCheckSelectedV->setCmds({ cache.comCheckSelectedV.get() });
-
-        cache.comCheckSelectedF.reset(new LYJ_VK::VKPipelineCompute(shaderPath + "/compute/checkSelectedF2UVZ.comp.spv"));
-        cache.comCheckSelectedF->setBufferBinding(0, cache.uboCom.get());
-        cache.comCheckSelectedF->setBufferBinding(1, cache.uvfcsBuffer.get());
-        cache.comCheckSelectedF->setBufferBinding(2, cache.PValidsBuffer.get());
-        cache.comCheckSelectedF->setBufferBinding(3, projector.fsBuffer.get());
-        cache.comCheckSelectedF->setBufferBinding(4, cache.fValidsBuffer.get());
-        cache.comCheckSelectedF->setBufferBinding(5, cache.selectedFaceIdsBuffer.get());
-        cache.comCheckSelectedF->setBufferBinding(6, cache.pointMaskBuffer.get());
-        cache.comCheckSelectedF->setRunKernel(cache.kernel_, 1, 1, cache.kernel_, 1, 1);
-        VK_CHECK_RESULT(cache.comCheckSelectedF->build());
-        cache.impCheckSelectedF.reset(new LYJ_VK::VKImp(0));
-        cache.impCheckSelectedF->setCmds({ cmdBarrierCheckF.get(), cache.comCheckSelectedF.get() });
-
-        cache.impProjectFull.reset(new LYJ_VK::VKImp(0));
-        cache.impProjectFull->setCmds({
-            cache.comTransV.get(),
-            cache.comTransN.get(),
-            cache.comTransF.get(),
-            cmdBarrierUVZToVertex.get(),
-            cache.graphDepth.get(),
-            cmdDepthToShaderRead.get(),
-            cache.comCheckV.get(),
-            cmdBarrierCheckF.get(), cache.comCheckF.get(),
-            });
-
-        cache.built_ = true;
+        cache.depthReadback = (outputs & Depth) ? depth->appendDownload(commands, depth->getSize()) : nullptr;
+        cache.faceIdReadback = (outputs & FaceIds) ? cache.fIdsImgBuffer->appendDownload(commands, cache.fIdsBufferSize) : nullptr;
+        cache.pointReadback = (outputs & VisiblePoints) ? cache.PValidsBuffer->appendDownload(commands, cache.PValidsBufferSize) : nullptr;
+        cache.faceReadback = checkFaces ? cache.fValidsBuffer->appendDownload(commands, cache.fValidsBufferSize) : nullptr;
+        cache.submission->setCmds({ &commands });
+        cache.recordedIndexCount = indexCount;
+        cache.recordedPointCount = pointCount;
+        cache.recordedFaceSelection = useFaceIds;
+        cache.recordedPointSelection = usePointIds;
+        cache.recordedOutputs = outputs;
     }
 
     bool prepareSelectedFaces(ProjectorVK& projector, ProjectorCacheVK& cache, std::vector<uint32_t>* faceIds)
@@ -185,11 +237,8 @@ namespace {
 
         cache.selectedFaceIds_.clear();
         cache.selectedIndices_.clear();
-        // 线程内复用临时缓冲，避免每次 project() 都重新分配
-        static thread_local std::vector<char> used;
-        static thread_local std::vector<uint32_t> faceUpload;
-        static thread_local std::vector<uint32_t> indexUpload;
-        used.assign(projector.fSize, 0);
+        auto& used = cache.usedFaces_;
+        used.assign(faceIds->empty() ? 0 : projector.fSize, false);
         cache.selectedFaceIds_.reserve(std::min<size_t>(faceIds->size(), projector.fSize));
         cache.selectedIndices_.reserve(std::min<size_t>(faceIds->size(), projector.fSize) * 3);
 
@@ -209,22 +258,11 @@ namespace {
         cache.uboComCPU_.projectFSize = static_cast<uint32_t>(cache.selectedFaceIds_.size());
         cache.uboComCPU_.projectFStep = (cache.uboComCPU_.projectFSize + cache.kernel_ - 1) / cache.kernel_;
 
-        const size_t paddedFaceCount = std::max<size_t>(16, ((cache.selectedFaceIds_.size() + 15) / 16) * 16);
-        const size_t paddedIndexCount = std::max<size_t>(16, ((cache.selectedIndices_.size() + 15) / 16) * 16);
-        faceUpload.assign(paddedFaceCount, 0);
-        indexUpload.assign(paddedIndexCount, 0);
-        std::copy(cache.selectedFaceIds_.begin(), cache.selectedFaceIds_.end(), faceUpload.begin());
-        std::copy(cache.selectedIndices_.begin(), cache.selectedIndices_.end(), indexUpload.begin());
-
-        LYJ_VK::VKFence uploadFence;
-        cache.selectedFaceIdsBuffer->upload(faceUpload.size() * sizeof(uint32_t), faceUpload.data(), cache.queue, uploadFence.ptr());
-        uploadFence.wait();
-        uploadFence.reset();
-        cache.selectedIndBuffer->upload(indexUpload.size() * sizeof(uint32_t), indexUpload.data(), cache.graphicQueue, uploadFence.ptr());
-        uploadFence.wait();
-        uploadFence.reset();
-
-        cache.graphDepth->setIndexBuffer(cache.selectedIndBuffer.get(), cache.selectedIndexCount);
+        // Empty draws still need a valid index buffer.
+        if (cache.selectedIndexCount)
+            cache.graphDepth->setIndexBuffer(cache.selectedIndBuffer.get(), cache.selectedIndexCount);
+        else
+            cache.graphDepth->setIndexBuffer(projector.fsBuffer.get(), 0);
         return true;
     }
 
@@ -234,36 +272,66 @@ namespace {
             return false;
 
         cache.selectedPointIds_.clear();
-        cache.pointMask_.assign(projector.PSize, 0);
-        static thread_local std::vector<char> used;
-        used.assign(projector.PSize, 0);
+        cache.pointMask_.assign(cache.pointMaskBufferSize / sizeof(uint32_t), 0);
         cache.selectedPointIds_.reserve(std::min<size_t>(pointIds->size(), projector.PSize));
 
         for (uint32_t pid : *pointIds) {
-            if (pid >= projector.PSize || used[pid])
+            if (pid >= projector.PSize)
                 continue;
-            used[pid] = 1;
+            auto& word = cache.pointMask_[pid / 32];
+            const uint32_t bit = 1u << (pid % 32);
+            if (word & bit)
+                continue;
+            word |= bit;
             cache.selectedPointIds_.push_back(pid);
-            cache.pointMask_[pid] = 1;
         }
 
         cache.uboComCPU_.usePointIds = 1;
         cache.uboComCPU_.projectPSize = static_cast<uint32_t>(cache.selectedPointIds_.size());
         cache.uboComCPU_.projectPStep = (cache.uboComCPU_.projectPSize + cache.kernel_ - 1) / cache.kernel_;
 
-        const size_t paddedPointCount = std::max<size_t>(16, ((cache.selectedPointIds_.size() + 15) / 16) * 16);
-        static thread_local std::vector<uint32_t> pointUpload;
-        pointUpload.assign(paddedPointCount, 0);
-        std::copy(cache.selectedPointIds_.begin(), cache.selectedPointIds_.end(), pointUpload.begin());
-
-        LYJ_VK::VKFence uploadFence;
-        cache.selectedPointIdsBuffer->upload(pointUpload.size() * sizeof(uint32_t), pointUpload.data(), cache.queue, uploadFence.ptr());
-        uploadFence.wait();
-        uploadFence.reset();
-        cache.pointMaskBuffer->upload(cache.pointMaskBufferSize, cache.pointMask_.data(), cache.queue, uploadFence.ptr());
-        uploadFence.wait();
-        uploadFence.reset();
         return true;
+    }
+
+    void uploadSelection(ProjectorCacheVK& cache, bool useFaces, bool usePoints, bool checkVisibility)
+    {
+        bool resized = false;
+        auto upload = [&](VKBufferHostStorage& buffer, std::vector<uint32_t>& values, VkDeviceSize limit) {
+            const VkDeviceSize bytes = values.size() * sizeof(uint32_t);
+            // The descriptor range may be smaller than the aligned allocation.
+            const VkDeviceSize range = buffer.getBufferInfo()->range;
+            if (bytes > range) {
+                const VkDeviceSize capacity = std::max(bytes, std::min(limit, range + range / 2));
+                buffer.resize(capacity);
+                if (!buffer.getBuffer()) {
+                    // A failed resize invalidates bindings to the previous allocation.
+                    cache.release();
+                    throw std::bad_alloc();
+                }
+                resized = true;
+            }
+            buffer.upload(bytes, values.data());
+        };
+        if (useFaces) {
+            upload(*cache.selectedFaceIdsBuffer, cache.selectedFaceIds_, cache.selectedFaceIdsBufferSize);
+            upload(*cache.selectedIndBuffer, cache.selectedIndices_, cache.selectedIndBufferSize);
+        }
+        if (usePoints) {
+            upload(*cache.pointMaskBuffer, cache.pointMask_, cache.pointMaskBufferSize);
+            if (checkVisibility)
+                upload(*cache.selectedPointIdsBuffer, cache.selectedPointIds_, cache.selectedPointIdsBufferSize);
+        }
+
+        if (resized) {
+            cache.recordedOutputs = 0;
+            cache.graphDepth->updateDescriptorSets();
+            if (cache.comCheckSelectedV)
+                cache.comCheckSelectedV->updateDescriptorSets();
+            if (cache.comCheckSelectedF)
+                cache.comCheckSelectedF->updateDescriptorSets();
+            if (cache.comCheckF)
+                cache.comCheckF->updateDescriptorSets();
+        }
     }
 
 // 逐阶段计时默认关闭（每帧多次 std::cout + endl 刷屏非常拖慢性能）；
@@ -311,7 +379,6 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     w_ = _w;
     h_ = _h;
     queueIndex_ = _queueIndex;
-    kernel_ = 1024;
 
     auto* lyjVK = GetLYJVKInstance();
     queue = lyjVK->getComputeQueue(queueIndex_);
@@ -322,27 +389,28 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
         graphicQueue = lyjVK->getGraphicQueue(0);
     fence_.reset(new LYJ_VK::VKFence());
 
-    PBufferSize = PSize_ * 3 * sizeof(float);
-    fBufferSize = fSize_ * 3 * sizeof(uint32_t);
-    fIdsBufferSize = w_ * h_ * sizeof(uint32_t);
+    PBufferSize = static_cast<VkDeviceSize>(PSize_) * 3 * sizeof(float);
+    fBufferSize = static_cast<VkDeviceSize>(fSize_) * 3 * sizeof(uint32_t);
+    fIdsBufferSize = static_cast<VkDeviceSize>(w_) * h_ * sizeof(uint32_t);
     PValidsBufferSize = PSize_ * sizeof(uint32_t);
     fValidsBufferSize = fSize_ * sizeof(uint32_t);
-    selectedFaceIdsBufferSize = std::max<uint32_t>(16, ((fSize_ + 15) / 16) * 16) * sizeof(uint32_t);
-    selectedPointIdsBufferSize = std::max<uint32_t>(16, ((PSize_ + 15) / 16) * 16) * sizeof(uint32_t);
-    pointMaskBufferSize = PSize_ * sizeof(uint32_t);
-    selectedIndBufferSize = std::max<uint32_t>(16, (((fSize_ * 3) + 15) / 16) * 16) * sizeof(uint32_t);
+    selectedFaceIdsBufferSize = fValidsBufferSize;
+    selectedPointIdsBufferSize = PValidsBufferSize;
+    pointMaskBufferSize = ((static_cast<VkDeviceSize>(PSize_) + 31) / 32) * sizeof(uint32_t);
+    selectedIndBufferSize = fBufferSize;
     selectedIndexCount = 0;
 
-    fIds_.assign(w_ * h_, UINT_MAX);
-    depths_.assign(w_ * h_, FLT_MAX);
-    PValids_.assign(PSize_, 0);
-    fValids_.assign(fSize_, 0);
+    usedFaces_.clear();
+    fIds_.clear();
+    depths_.clear();
+    PValids_.clear();
+    fValids_.clear();
     selectedFaceIds_.clear();
     selectedIndices_.clear();
     selectedPointIds_.clear();
-    pointMask_.assign(PSize_, 0);
+    pointMask_.clear();
 
-    TBuffer.reset(new LYJ_VK::VKBufferCompute());
+    TBuffer = std::make_shared<VKBufferHostStorage>();
     TBuffer->resize(12 * sizeof(float));
     uboCom.reset(new LYJ_VK::VKBufferUniform());
     uboGraph.reset(new LYJ_VK::VKBufferUniform());
@@ -351,21 +419,18 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     uvPsBuffer->resize(PBufferSize);
     fncsBuffer.reset(new LYJ_VK::VKBufferCompute());
     fncsBuffer->resize(fBufferSize);
-    uvfcsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    uvfcsBuffer->resize(fBufferSize);
 
     PValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    PValidsBuffer->resize(PValidsBufferSize);
     fValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    fValidsBuffer->resize(fValidsBufferSize);
-    selectedFaceIdsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    selectedFaceIdsBuffer->resize(selectedFaceIdsBufferSize);
-    selectedPointIdsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    selectedPointIdsBuffer->resize(selectedPointIdsBufferSize);
-    pointMaskBuffer.reset(new LYJ_VK::VKBufferCompute());
-    pointMaskBuffer->resize(pointMaskBufferSize);
-    selectedIndBuffer.reset(new LYJ_VK::VKBufferIndex());
-    selectedIndBuffer->resize(selectedIndBufferSize);
+    // Keep inactive shader bindings valid until the first selection needs real storage.
+    selectedFaceIdsBuffer = std::make_shared<VKBufferHostStorage>();
+    selectedFaceIdsBuffer->resize(sizeof(uint32_t));
+    selectedPointIdsBuffer = std::make_shared<VKBufferHostStorage>();
+    selectedPointIdsBuffer->resize(sizeof(uint32_t));
+    pointMaskBuffer = std::make_shared<VKBufferHostStorage>();
+    pointMaskBuffer->resize(sizeof(uint32_t));
+    selectedIndBuffer = std::make_shared<VKBufferHostStorage>();
+    selectedIndBuffer->getBufferUsageFlags() |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     fIdsImgBuffer.reset(new LYJ_VK::VKBufferColorImage(w_, h_, 1, 4, LYJ_VK::VKBufferImage::IMAGEVALUETYPE::UINT32));
     depthsImgBuffer.reset(new LYJ_VK::VKBufferDepthImage(w_, h_));
     built_ = false;
@@ -373,31 +438,13 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
 
 void ProjectorCacheVK::release()
 {
-    if (depthsImgBuffer) depthsImgBuffer->releaseBufferCopy();
-    if (fIdsImgBuffer) fIdsImgBuffer->releaseBufferCopy();
-    if (PValidsBuffer) PValidsBuffer->releaseBufferCopy();
-    if (fValidsBuffer) fValidsBuffer->releaseBufferCopy();
-    if (selectedFaceIdsBuffer) selectedFaceIdsBuffer->releaseBufferCopy();
-    if (selectedPointIdsBuffer) selectedPointIdsBuffer->releaseBufferCopy();
-    if (pointMaskBuffer) pointMaskBuffer->releaseBufferCopy();
-    if (selectedIndBuffer) selectedIndBuffer->releaseBufferCopy();
-
-    cmdBars.clear();
-
-    destroyPtr(impTransV);
-    destroyPtr(impTransF);
-    destroyPtr(impTransN);
-    destroyPtr(impTransUVZ);
-    destroyPtr(impDepths);
-    destroyPtr(impDepthToShaderRead);
-    destroyPtr(impCheckV);
-    destroyPtr(impCheckF);
-    destroyPtr(impCheckSelectedV);
-    destroyPtr(impCheckSelectedF);
-    destroyPtr(impProjectFull);
+    destroyPtr(submission);
+    boundVertices.reset();
+    commands.clear();
+    depthReadback = faceIdReadback = pointReadback = faceReadback = nullptr;
+    recordedOutputs = 0;
 
     destroyPtr(comTransV);
-    destroyPtr(comTransF);
     destroyPtr(comTransN);
     destroyPtr(graphDepth);
     destroyPtr(comCheckV);
@@ -410,7 +457,6 @@ void ProjectorCacheVK::release()
     destroyPtr(uboGraph);
     destroyPtr(uvPsBuffer);
     destroyPtr(fncsBuffer);
-    destroyPtr(uvfcsBuffer);
     destroyPtr(PValidsBuffer);
     destroyPtr(fValidsBuffer);
     destroyPtr(selectedFaceIdsBuffer);
@@ -428,19 +474,13 @@ bool ProjectorVK::create(const float* Pws, const unsigned int _PSize,
     const float* centers, const float* fNormals, const unsigned int* faces, const unsigned int _fSize,
     float* camParams, const int w, const int h, CameraModel cameraModel)
 {
-    if (Pws == nullptr || centers == nullptr || fNormals == nullptr || faces == nullptr ||
+    if (Pws == nullptr || fNormals == nullptr || faces == nullptr ||
         camParams == nullptr || _PSize == 0 || _fSize == 0 || w <= 0 || h <= 0)
         return false;
 
-    lyjVK = GetLYJVKInstance();
-    if (!lyjVK->isInited())
-    {
-        if (lyjVK->init(false, nullptr, false) != VK_SUCCESS)
-        {
-            std::cout << "init vulkan fail!" << std::endl;
-            return false;
-        }
-    }
+    auto* lyjVK = GetLYJVKInstance();
+    if (lyjVK->init() != VK_SUCCESS || !getAvailableProjectorQueueCount())
+        return false;
     // 重复 create 时先释放上一份资源，否则会泄漏 GPU 内存
     release();
 
@@ -451,89 +491,42 @@ bool ProjectorVK::create(const float* Pws, const unsigned int _PSize,
 
     uboComCPU_.vSize = PSize;
     uboComCPU_.fSize = fSize;
-    uboComCPU_.w = w;
-    uboComCPU_.h = h;
-    uboComCPU_.vStep = (PSize + 1023) / kernel_;
-    uboComCPU_.fStep = (fSize + 1023) / kernel_;
-    uboComCPU_.fx = camParams[0];
-    uboComCPU_.fy = camParams[1];
-    uboComCPU_.cx = camParams[2];
-    uboComCPU_.cy = camParams[3];
-    uboComCPU_.cameraModel = static_cast<uint32_t>(cameraModel);
-    uboComCPU_.padding0 = 0;
-    uboComCPU_.padding1 = 0;
-    if (cameraModel == CameraModel::Fisheye) {
-        uboComCPU_.distortion[0] = camParams[4];
-        uboComCPU_.distortion[1] = camParams[5];
-        uboComCPU_.distortion[2] = camParams[6];
-        uboComCPU_.distortion[3] = camParams[7];
-    }
-    else {
-        uboComCPU_.distortion[0] = 0.0f;
-        uboComCPU_.distortion[1] = 0.0f;
-        uboComCPU_.distortion[2] = 0.0f;
-        uboComCPU_.distortion[3] = 0.0f;
-    }
+    setCameraParameters(uboComCPU_, uboGraphCPU_, camParams, w, h, cameraModel);
+    uboComCPU_.vStep = (PSize + kernel_ - 1) / kernel_;
+    uboComCPU_.fStep = (fSize + kernel_ - 1) / kernel_;
     uboComCPU_.detd = 0.1f;
     uboComCPU_.maxD = 30.0f;
     uboComCPU_.minD = 0.1f;
     uboComCPU_.csTh = 0.0f;
-    uboComCPU_.dStep = (w * h) / kernel_;
     uboComCPU_.projectFSize = fSize;
-    uboComCPU_.projectFStep = (fSize + 1023) / kernel_;
+    uboComCPU_.projectFStep = (fSize + kernel_ - 1) / kernel_;
     uboComCPU_.useFaceIds = 0;
     uboComCPU_.projectPSize = PSize;
-    uboComCPU_.projectPStep = (PSize + 1023) / kernel_;
+    uboComCPU_.projectPStep = (PSize + kernel_ - 1) / kernel_;
     uboComCPU_.usePointIds = 0;
 
-    uboGraphCPU_.halfW = w / 2.0f;
-    uboGraphCPU_.halfH = h / 2.0f;
     uboGraphCPU_.maxD = uboComCPU_.maxD;
     uboGraphCPU_.csTh = uboComCPU_.csTh;
     uboGraphCPU_.useFaceIds = 0;
     uboGraphCPU_.usePointIds = 0;
-    uboGraphCPU_.padding1 = 0;
+    uboGraphCPU_.minD = uboComCPU_.minD;
     uboGraphCPU_.padding2 = 0;
 
     PBufferSize = uboComCPU_.vSize * 3 * sizeof(float);
     fBufferSize = uboComCPU_.fSize * 3 * sizeof(uint32_t);
     faces_.assign(faces, faces + static_cast<size_t>(fSize) * 3);
-    fence_.reset(new LYJ_VK::VKFence());
-    auto& fence = *fence_;
-    queue = lyjVK->getComputeQueue(0);
-    graphicQueue = lyjVK->getGraphicQueue(0);
-    if (queue == VK_NULL_HANDLE || graphicQueue == VK_NULL_HANDLE)
-    {
-        std::cout << "no compute/graphics queue available for projector!" << std::endl;
-        return false;
-    }
+    const VkQueue queue = lyjVK->getComputeQueue(0);
 
-    PwsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    PwsBuffer->upload(PBufferSize, (void*)Pws, queue, fence.ptr());
-    fence.wait();
-    fence.reset();
-    fsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    fsBuffer->upload(fBufferSize, (void*)faces, queue, fence.ptr());
-    fence.wait();
-    fence.reset();
-    fcwsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    fcwsBuffer->upload(fBufferSize, (void*)centers, queue, fence.ptr());
-    fence.wait();
-    fence.reset();
-    fnsBuffer.reset(new LYJ_VK::VKBufferCompute());
-    fnsBuffer->upload(fBufferSize, (void*)fNormals, queue, fence.ptr());
-    fence.wait();
-    fence.reset();
-    indBuffer.reset(new LYJ_VK::VKBufferIndex());
-    indBuffer->upload(fBufferSize, (void*)faces, graphicQueue, fence.ptr());
-    fence.wait();
-    fence.reset();
-
+    PwsBuffer = std::make_shared<VKBufferCompute>();
+    PwsBuffer->upload(PBufferSize, const_cast<float*>(Pws), queue);
     PwsBuffer->releaseBufferCopy();
+    fsBuffer = std::make_shared<VKBufferCompute>();
+    fsBuffer->getBufferUsageFlags() |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    fsBuffer->upload(fBufferSize, const_cast<unsigned int*>(faces), queue);
     fsBuffer->releaseBufferCopy();
-    fcwsBuffer->releaseBufferCopy();
+    fnsBuffer = std::make_shared<VKBufferCompute>();
+    fnsBuffer->upload(fBufferSize, const_cast<float*>(fNormals), queue);
     fnsBuffer->releaseBufferCopy();
-    indBuffer->releaseBufferCopy();
     return true;
 }
 
@@ -542,15 +535,27 @@ uint32_t ProjectorVK::getQueueCount() const
     return getAvailableProjectorQueueCount();
 }
 
+bool ProjectorVK::setCamera(ProjectorCacheVK& cache, const float* camParams, int w, int h,
+    CameraModel cameraModel)
+{
+    if (!PwsBuffer || !camParams || w <= 0 || h <= 0 || !cache.queue || !cache.fence_)
+        return false;
+    buildProjectorCache(*this, cache, w, h);
+    setCameraParameters(cache.uboComCPU_, cache.uboGraphCPU_, camParams, w, h, cameraModel);
+    return cache.built_;
+}
+
 void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, unsigned int* fIds,
     char* allVisiblePIds, char* allVisibleFIds, float minD, float maxD, float csTh, float detDTh,
     std::vector<uint32_t>* faceIds, std::vector<uint32_t>* pointIds)
 {
     LYJ_PROFILE_SCOPE("project total");
-    if (cache.queue == VK_NULL_HANDLE || cache.graphicQueue == VK_NULL_HANDLE || !cache.fence_)
+    const uint32_t outputs = (depths ? Depth : 0) | (fIds ? FaceIds : 0) |
+        (allVisiblePIds ? VisiblePoints : 0) | (allVisibleFIds ? VisibleFaces : 0);
+    if (!outputs || !Tcw || !PwsBuffer || !cache.queue || !cache.fence_)
         return;
-    if (!cache.built_)
-        buildProjectorCache(*this, cache);
+    if (!cache.built_ || cache.boundVertices.lock() != PwsBuffer)
+        buildProjectorCache(*this, cache, w_, h_);
     if (!cache.built_)
         return;
 
@@ -565,7 +570,7 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
         cache.uboComCPU_.useFaceIds = 0;
         cache.uboComCPU_.projectFSize = fSize;
         cache.uboComCPU_.projectFStep = (fSize + cache.kernel_ - 1) / cache.kernel_;
-        cache.graphDepth->setIndexBuffer(indBuffer.get(), fSize * 3);
+        cache.graphDepth->setIndexBuffer(fsBuffer.get(), fSize * 3);
     }
     if (!usePointIds) {
         cache.uboComCPU_.usePointIds = 0;
@@ -573,124 +578,41 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
         cache.uboComCPU_.projectPStep = (PSize + cache.kernel_ - 1) / cache.kernel_;
     }
     cache.uboGraphCPU_.maxD = maxD;
+    cache.uboGraphCPU_.minD = minD;
     cache.uboGraphCPU_.csTh = csTh;
     cache.uboGraphCPU_.useFaceIds = useFaceIds ? 1 : 0;
     cache.uboGraphCPU_.usePointIds = usePointIds ? 1 : 0;
 
     {
-        LYJ_PROFILE_SCOPE("upload/reset");
-        cache.TBuffer->upload(12 * sizeof(float), Tcw, cache.queue);
-        cache.uboCom->upload(sizeof(LYJ_VK::UBOProjectCompute), &cache.uboComCPU_, cache.queue);
-        cache.uboGraph->upload(sizeof(LYJ_VK::UBOProjectGraph), &cache.uboGraphCPU_, cache.queue);
-        cache.PValidsBuffer->resetData(cache.PValidsBufferSize, cache.queue);
-        cache.fValidsBuffer->resetData(cache.fValidsBufferSize, cache.queue, fence.ptr());
-        fence.wait();
-        fence.reset();
+        LYJ_PROFILE_SCOPE("upload");
+        if (useFaceIds || usePointIds)
+            uploadSelection(cache, useFaceIds, usePointIds, allVisiblePIds || allVisibleFIds);
+        cache.TBuffer->upload(12 * sizeof(float), Tcw);
+        cache.uboCom->upload(sizeof(UBOProjectCompute), &cache.uboComCPU_);
+        cache.uboGraph->upload(sizeof(UBOProjectGraph), &cache.uboGraphCPU_);
     }
-
-    if (!useFaceIds && !usePointIds && cache.queue == cache.graphicQueue) {
-        LYJ_PROFILE_SCOPE("gpu full");
-        cache.impProjectFull->run(cache.queue, fence.ptr());
-        fence.wait();
-        fence.reset();
-    }
-    else {
-        {
-            LYJ_PROFILE_SCOPE("gpu transform");
-            cache.impTransV->run(cache.queue);
-            cache.impTransN->run(cache.queue);
-            cache.impTransF->run(cache.queue, fence.ptr());
-            fence.wait();
-            fence.reset();
-        }
-        {
-            LYJ_PROFILE_SCOPE("gpu uv vertex barrier");
-            cache.impTransUVZ->run(cache.queue, fence.ptr());
-            fence.wait();
-            fence.reset();
-        }
-        {
-            LYJ_PROFILE_SCOPE("gpu depth draw");
-            if (useFaceIds) {
-                LYJ_VK::VKImp impSelectedDepth(0);
-                impSelectedDepth.setCmds({ cache.graphDepth.get() });
-				impSelectedDepth.runAndWait(cache.queue, fence.ptr());
-            }
-            else {
-                cache.impDepths->run(cache.queue, fence.ptr());
-            }
-            fence.wait();
-            fence.reset();
-        }
-        {
-            LYJ_PROFILE_SCOPE("gpu depth shader read");
-            cache.impDepthToShaderRead->run(cache.queue, fence.ptr());
-            fence.wait();
-            fence.reset();
-        }
-        {
-            LYJ_PROFILE_SCOPE("gpu check");
-            if (useFaceIds || usePointIds) {
-                cache.impCheckSelectedV->run(cache.queue);
-                cache.impCheckSelectedF->run(cache.queue, fence.ptr());
-            }
-            else {
-                cache.impCheckV->run(cache.queue);
-                cache.impCheckF->run(cache.queue, fence.ptr());
-            }
-            fence.wait();
-            fence.reset();
-        }
-    }
-
-    void* datad = nullptr;
-    void* dataf = nullptr;
-    void* pvalidPtr = nullptr;
-    void* fvalidPtr = nullptr;
     {
-        LYJ_PROFILE_SCOPE("download submit/wait");
-        LYJ_VK::VKFence graphicFence;
-        if (depths)
-            datad = cache.depthsImgBuffer->download(cache.uboComCPU_.w * cache.uboComCPU_.h * sizeof(float), cache.graphicQueue, fIds ? nullptr : graphicFence.ptr());
-        if (fIds)
-            dataf = cache.fIdsImgBuffer->download(cache.fIdsBufferSize, cache.graphicQueue, graphicFence.ptr());
-        if (allVisiblePIds)
-            pvalidPtr = cache.PValidsBuffer->download(cache.PValidsBufferSize, cache.queue, allVisibleFIds ? nullptr : fence.ptr());
-        if (allVisibleFIds)
-            fvalidPtr = cache.fValidsBuffer->download(cache.fValidsBufferSize, cache.queue, fence.ptr());
-        if (datad || dataf)
-            graphicFence.wait();
-        if (pvalidPtr || fvalidPtr) {
-            fence.wait();
-            fence.reset();
-        }
-        if (datad)
-            cache.depthsImgBuffer->invalidateBufferCopy(cache.uboComCPU_.w * cache.uboComCPU_.h * sizeof(float));
-        if (dataf)
-            cache.fIdsImgBuffer->invalidateBufferCopy();
-        if (pvalidPtr)
-            cache.PValidsBuffer->invalidateBufferCopy();
-        if (fvalidPtr)
-            cache.fValidsBuffer->invalidateBufferCopy();
+        LYJ_PROFILE_SCOPE("gpu projection and readback");
+        prepareCommands(*this, cache, outputs);
+        cache.submission->run(cache.queue, fence.ptr());
+        fence.wait();
+        fence.reset();
     }
     {
         LYJ_PROFILE_SCOPE("download memcpy");
-        if (datad)
-            memcpy(cache.depths_.data(), datad, cache.uboComCPU_.w * cache.uboComCPU_.h * sizeof(float));
-        if (dataf)
-            memcpy(cache.fIds_.data(), dataf, cache.fIdsBufferSize);
-        if (pvalidPtr)
-            memcpy(cache.PValids_.data(), pvalidPtr, cache.PValidsBufferSize);
-        if (fvalidPtr)
-            memcpy(cache.fValids_.data(), fvalidPtr, cache.fValidsBufferSize);
+        if (cache.depthReadback)
+            cache.depthReadback->download(cache.depthsImgBuffer->getSize(), cache.depths_.data());
+        if (cache.faceIdReadback)
+            cache.faceIdReadback->download(cache.fIdsBufferSize, cache.fIds_.data());
+        if (cache.pointReadback)
+            cache.pointReadback->download(cache.PValidsBufferSize, cache.PValids_.data());
+        if (cache.faceReadback)
+            cache.faceReadback->download(cache.fValidsBufferSize, cache.fValids_.data());
     }
 
-    if (!depths && !fIds && !allVisiblePIds && !allVisibleFIds)
-        return;
-
-    const uint32_t sss = cache.uboComCPU_.w * cache.uboComCPU_.h;
+    const uint32_t pixelCount = (depths || fIds) ? cache.uboComCPU_.w * cache.uboComCPU_.h : 0;
     auto copyOutputs = [&](uint64_t s, uint64_t e) {
-        for (uint64_t i = s; i < e && i < sss; ++i) {
+        for (uint64_t i = s; i < e && i < pixelCount; ++i) {
             if (depths) {
                 if (cache.depths_[i] == FLT_MAX || cache.depths_[i] == 0 || cache.depths_[i] == 1)
                     depths[i] = FLT_MAX;
@@ -725,9 +647,7 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
         }
         };
 
-    uint64_t maxSize = 0;
-    if (depths || fIds)
-        maxSize = std::max<uint64_t>(maxSize, sss);
+    uint64_t maxSize = pixelCount;
     if (allVisiblePIds)
         maxSize = std::max<uint64_t>(maxSize, cache.uboComCPU_.vSize);
     if (allVisibleFIds)
@@ -758,10 +678,7 @@ void ProjectorVK::release()
 {
     destroyPtr(PwsBuffer);
     destroyPtr(fsBuffer);
-    destroyPtr(fcwsBuffer);
     destroyPtr(fnsBuffer);
-    destroyPtr(indBuffer);
-    fence_.reset();
 }
 
 NSP_VULKAN_LYJ_END

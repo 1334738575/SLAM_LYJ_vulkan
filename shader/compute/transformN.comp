@@ -1,5 +1,5 @@
 #version 450
-layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) uniform UBO
 {
@@ -41,14 +41,8 @@ layout(binding = 3) buffer Data3{
 
 void main()
 {
-    uint ind = gl_GlobalInvocationID.x;
-
-    if(ind*ubo.fStep >= ubo.fSize)
-        return;
-    for(uint i=ind*ubo.fStep;i<(ind+1)*ubo.fStep;++i)
-    {
-        if(i >= ubo.fSize)
-            return;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < ubo.fSize; i += stride) {
         ncs[i*3+0] = T[0] * nws[i*3+0] + T[3] * nws[i*3+1] + T[6] * nws[i*3+2];
         ncs[i*3+1] = T[1] * nws[i*3+0] + T[4] * nws[i*3+1] + T[7] * nws[i*3+2];
         ncs[i*3+2] = T[2] * nws[i*3+0] + T[5] * nws[i*3+1] + T[8] * nws[i*3+2];

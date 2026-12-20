@@ -10,7 +10,7 @@ layout (binding = 0) uniform UBO
     float csTh;
     uint useFaceIds;
     uint usePointIds;
-    uint padding1;
+    float minD;
     uint padding2;
 } ubo;
 
@@ -34,8 +34,15 @@ layout(binding = 4) buffer PointMaskData
     uint pointMask[];
 };
 
+bool selectedPoint(uint id)
+{
+    return (pointMask[id / 32u] & (1u << (id % 32u))) != 0u;
+}
+
 void main() 
 {
+    if (gl_FragCoord.z * ubo.maxD <= ubo.minD)
+        discard;
     uint fid = uint(gl_PrimitiveID);
     if (ubo.useFaceIds != 0)
         fid = faceIds[fid];
@@ -43,12 +50,11 @@ void main()
         uint p0 = faces[fid * 3 + 0];
         uint p1 = faces[fid * 3 + 1];
         uint p2 = faces[fid * 3 + 2];
-        if (pointMask[p0] == 0 || pointMask[p1] == 0 || pointMask[p2] == 0)
+        if (!selectedPoint(p0) || !selectedPoint(p1) || !selectedPoint(p2))
             discard;
     }
     if (fncs[fid * 3 + 2] >= ubo.csTh)
         discard;
 
 	fId = gl_PrimitiveID + 1;
-	gl_FragDepth = gl_FragCoord.z;
 }

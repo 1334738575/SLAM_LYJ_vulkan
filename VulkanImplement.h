@@ -22,6 +22,7 @@ public:
 		std::vector<VkSemaphore> _signalSemaphores= std::vector<VkSemaphore>(),
 		const VkPipelineStageFlags* _waitStageMask= nullptr);
 	void runAndWait(VkQueue _queue, VkFence _fence = nullptr);
+	static void signalFence(VkQueue queue, VkFence fence);
 	void destroy();
 private:
 	bool build();

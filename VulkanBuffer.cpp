@@ -15,20 +15,16 @@ VKBufferAbr::~VKBufferAbr()
 }
 void VKBufferAbr::resize(VkDeviceSize _size)
 {
-	if (_size <= m_size)
+	if (_size == 0)
 		return;
-	else
-	{
-		destroy(true, false);
-		m_size = (_size + 63) / 64 * 64;
-		if (createVkBuffer() != VK_SUCCESS)
-			return destroy();
-		if (m_size > m_capacity) {
-			destroy(false, true);
-			if (createVkMemory() != VK_SUCCESS)
-				return destroy();
-		}
+	if (_size <= m_size && m_buffer && m_memory) {
+		m_bufferInfo.range = std::max(m_bufferInfo.range, _size);
+		return;
 	}
+	destroy(true, false);
+	m_size = (_size + 63) / 64 * 64;
+	if (m_size < _size || createVkBuffer() != VK_SUCCESS || createVkMemory() != VK_SUCCESS)
+		return destroy();
 	if (vkBindBufferMemory(m_device, m_buffer, m_memory, 0) != VK_SUCCESS)
 		return destroy();
 	setupDescriptor(_size, 0);
@@ -48,30 +44,55 @@ VkResult VKBufferAbr::createVkMemory()
 {
 	VkMemoryRequirements memoryRequires;
 	vkGetBufferMemoryRequirements(m_device, m_buffer, &memoryRequires);
-	m_capacity = memoryRequires.size;
+	if (m_memory && m_capacity >= memoryRequires.size && m_memoryType != UINT32_MAX &&
+		(memoryRequires.memoryTypeBits & (1u << m_memoryType)))
+		return VK_SUCCESS;
+	destroy(false, true);
 	VkMemoryAllocateInfo memoryAllocateInfo{};
 	memoryAllocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	memoryAllocateInfo.allocationSize = memoryRequires.size;
-	memoryAllocateInfo.memoryTypeIndex = GetLYJVKInstance()->getMemoryTypeIndex(memoryRequires.memoryTypeBits, m_memoryPropertyFlags);
-	return vkAllocateMemory(m_device, &memoryAllocateInfo, nullptr, &m_memory);
+	auto* instance = GetLYJVKInstance();
+	uint32_t type = instance->getMemoryTypeIndex(memoryRequires.memoryTypeBits, m_memoryPropertyFlags);
+	if (type == UINT32_MAX && (m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+		type = instance->getMemoryTypeIndex(memoryRequires.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	}
+	if (type == UINT32_MAX)
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	memoryAllocateInfo.memoryTypeIndex = type;
+	const VkResult result = vkAllocateMemory(m_device, &memoryAllocateInfo, nullptr, &m_memory);
+	if (result == VK_SUCCESS) {
+		m_capacity = memoryRequires.size;
+		m_memoryType = type;
+		m_allocatedFlags = instance->m_memProperties.memoryTypes[type].propertyFlags;
+	}
+	return result;
+}
+VkResult VKBufferAbr::syncMappedRange(VkDeviceSize size, VkDeviceSize offset, bool hostWrite)
+{
+	if (!size || (m_allocatedFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		return VK_SUCCESS;
+	// Each buffer owns a dedicated, fully mapped allocation. The last atom can be partial.
+	if (offset >= m_capacity || (size != VK_WHOLE_SIZE && size > m_capacity - offset))
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	const VkDeviceSize atom = GetLYJVKInstance()->m_devProperties.limits.nonCoherentAtomSize;
+	const VkDeviceSize end = size == VK_WHOLE_SIZE ? m_capacity : std::min(m_capacity, (offset + size + atom - 1) / atom * atom);
+	VkMappedMemoryRange range{};
+	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+	range.memory = m_memory;
+	range.offset = offset - offset % atom;
+	range.size = end - range.offset;
+	if (hostWrite)
+		return vkFlushMappedMemoryRanges(m_device, 1, &range);
+	return vkInvalidateMappedMemoryRanges(m_device, 1, &range);
 }
 VkResult VKBufferAbr::flush(VkDeviceSize size, VkDeviceSize offset)
 {
-	VkMappedMemoryRange mappedRange = {};
-	mappedRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-	mappedRange.memory = m_memory;
-	mappedRange.offset = offset;
-	mappedRange.size = size;
-	return vkFlushMappedMemoryRanges(m_device, 1, &mappedRange);
+	return syncMappedRange(size, offset, true);
 }
 VkResult VKBufferAbr::invalidate(VkDeviceSize size, VkDeviceSize offset)
 {
-	VkMappedMemoryRange mappedRange = {};
-	mappedRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-	mappedRange.memory = m_memory;
-	mappedRange.offset = offset;
-	mappedRange.size = size;
-	return vkInvalidateMappedMemoryRanges(m_device, 1, &mappedRange);
+	return syncMappedRange(size, offset, false);
 }
 void VKBufferAbr::setupDescriptor(VkDeviceSize size, VkDeviceSize offset)
 {
@@ -89,28 +110,36 @@ VKBufferTrans::VKBufferTrans()
 VKBufferTrans::~VKBufferTrans()
 {
 }
+void* VKBufferTrans::mapGPU2CPU(VkDeviceSize size)
+{
+	resize(size);
+	if (!m_memory)
+		return nullptr;
+	if (!m_mapped && vkMapMemory(m_device, m_memory, 0, VK_WHOLE_SIZE, 0, &m_mapped) != VK_SUCCESS) {
+		m_mapped = nullptr;
+		return nullptr;
+	}
+	return m_mapped;
+}
 void VKBufferTrans::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
-	resize(_size);
-	mapGPU2CPU(_size, 0);
-	copyTo(_data, _size, true);
-	flush(_size);
-	unmapGPU2CPU();
+	if (!_data || !_size || !mapGPU2CPU(_size))
+		return;
+	memcpy(m_mapped, _data, static_cast<size_t>(_size));
+	VK_CHECK_RESULT(flush(_size));
 }
 void VKBufferTrans::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
-	resize(_size);
-	mapGPU2CPU(_size, 0);
-	invalidate(_size);
-	copyTo(_data, _size, false);
-	unmapGPU2CPU();
-	return;
+	if (_data && _size) {
+		if (const void* src = download(_size, _queue, _fence))
+			memcpy(_data, src, static_cast<size_t>(_size));
+	}
 }
 void* VKBufferTrans::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
-	resize(_size);
-	if (!m_mapped)
-		mapGPU2CPU(VK_WHOLE_SIZE, 0);
+	if (!mapGPU2CPU(_size))
+		return nullptr;
+	VK_CHECK_RESULT(invalidate(_size));
 	return m_mapped;
 }
 VkResult VKBufferTrans::invalidateHost(VkDeviceSize size, VkDeviceSize offset)
@@ -119,13 +148,10 @@ VkResult VKBufferTrans::invalidateHost(VkDeviceSize size, VkDeviceSize offset)
 }
 void VKBufferTrans::resetData(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
-	if (_size <= 0)
+	if (!_size || !mapGPU2CPU(_size))
 		return;
-	resize(_size);
-	mapGPU2CPU(_size, 0);
-	memset(m_mapped, 0, _size);
-	flush(_size);
-	unmapGPU2CPU();
+	memset(m_mapped, 0, static_cast<size_t>(_size));
+	VK_CHECK_RESULT(flush(_size));
 }
 void VKBufferTrans::destroy(bool _bf, bool _mem)
 {
@@ -144,18 +170,6 @@ void VKBufferTrans::destroy(bool _bf, bool _mem)
 		m_memory = VK_NULL_HANDLE;
 		m_capacity = 0;
 	}
-}
-VkResult VKBufferTrans::mapGPU2CPU(VkDeviceSize _size, VkDeviceSize _offset)
-{
-	return vkMapMemory(m_device, m_memory, _offset, _size, 0, &m_mapped);
-}
-void VKBufferTrans::copyTo(void* _data, VkDeviceSize _size, bool _isFromCPU)
-{
-	assert(m_mapped);
-	if (_isFromCPU)
-		memcpy(m_mapped, _data, _size);
-	else
-		memcpy(_data, m_mapped, _size);
 }
 void VKBufferTrans::unmapGPU2CPU()
 {
@@ -188,64 +202,60 @@ void VKBufferDevice::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkF
 		std::cout << "need queue!" << std::endl;
 		return;
 	}
+	if (!_size || !_data)
+		return;
 	resize(_size);
-	if (m_bufferCopy == nullptr)
-		m_bufferCopy.reset(new VKBufferTrans());
-	VkDeviceSize sss = (_size + 63) / 64 * 64;
-	m_bufferCopy->upload(sss, _data);
+	if (!m_buffer)
+		return;
+	if (!m_bufferCopy)
+		m_bufferCopy = std::make_shared<VKBufferTrans>();
+	m_bufferCopy->upload(_size, _data);
+	if (!m_bufferCopy->getBuffer())
+		return;
 
-	LYJ_VK::VKCommandBufferBarrier cmdBufferBarrierSrc(
-		{ m_bufferCopy->getBuffer() },
-		VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-	LYJ_VK::VKCommandBufferBarrier cmdBufferBarrierDst(
-		{ m_buffer },
+	// Queue submission makes prior host writes visible to the transfer.
+	VKCommandTransfer copy(m_bufferCopy->getBuffer(), m_buffer, _size);
+	VKCommandBufferBarrier ready({ m_buffer },
 		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	LYJ_VK::VKCommandTransfer cmdTransfer(m_bufferCopy->getBuffer(), m_buffer, m_bufferCopy->getSize());
-	LYJ_VK::VKImp vkImp(0);
-	vkImp.setCmds({ &cmdBufferBarrierSrc, &cmdTransfer, &cmdBufferBarrierDst });
-	vkImp.runAndWait(_queue, _fence);
+	VKImp submit(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+	submit.setCmds({ &copy, &ready });
+	submit.runAndWait(_queue, _fence);
+}
+VKBufferTrans* VKBufferDevice::appendDownload(VKCommandList& commands, VkDeviceSize size)
+{
+	if (!m_buffer || !size || size > m_size)
+		return nullptr;
+	if (!m_bufferCopy)
+		m_bufferCopy = std::make_shared<VKBufferDownload>();
+	m_bufferCopy->resize(size);
+	if (!m_bufferCopy->getBuffer())
+		return nullptr;
+	commands.add(std::make_shared<VKCommandBufferBarrier>(std::vector<VkBuffer>{ m_buffer },
+		VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
+	commands.add(std::make_shared<VKCommandTransfer>(m_buffer, m_bufferCopy->getBuffer(), size));
+	commands.add(std::make_shared<VKCommandBufferBarrier>(std::vector<VkBuffer>{ m_bufferCopy->getBuffer() },
+		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT));
+	return m_bufferCopy.get();
 }
 void VKBufferDevice::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
-	if (_queue == VK_NULL_HANDLE)
-	{
-		std::cout << "need queue!" << std::endl;
-		return;
+	if (_data) {
+		if (const void* src = download(_size, _queue, _fence))
+			memcpy(_data, src, static_cast<size_t>(_size));
 	}
-	if (m_bufferCopy == nullptr || _data == nullptr)
-	{
-		return;
-	}
-	LYJ_VK::VKCommandMemoryBarrier cmdMemoryBarrier;
-	LYJ_VK::VKCommandMemoryBarrier cmdMemoryBarrier2;
-	LYJ_VK::VKCommandTransfer cmdTransfer(m_buffer, m_bufferCopy->getBuffer(), _size);
-	LYJ_VK::VKImp vkImp(0);
-	vkImp.setCmds({ &cmdMemoryBarrier, &cmdTransfer, &cmdMemoryBarrier2 });
-	VKFence fence;
-	vkImp.runAndWait(_queue, fence.ptr());
-	fence.wait();
-	m_bufferCopy->download(_size, _data);
-	return;
 }
 void* VKBufferDevice::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
-	if (_queue == VK_NULL_HANDLE)
-	{
-		std::cout << "need queue!" << std::endl;
+	VKCommandList commands;
+	if (!_queue || !appendDownload(commands, _size))
 		return nullptr;
-	}
-	if (!m_bufferCopy)
-		m_bufferCopy.reset(new VKBufferDownload());
-	void* ret = m_bufferCopy->download(_size);
-	LYJ_VK::VKCommandMemoryBarrier cmdMemoryBarrier;
-	LYJ_VK::VKCommandMemoryBarrier cmdMemoryBarrier2;
-	LYJ_VK::VKCommandTransfer cmdTransfer(m_buffer, m_bufferCopy->getBuffer(), _size);
-	LYJ_VK::VKImp vkImp(0);
-	vkImp.setCmds({ &cmdMemoryBarrier, &cmdTransfer, &cmdMemoryBarrier2 });
-	vkImp.runAndWait(_queue, _fence);
-	return ret;
+	VKImp submit(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+	submit.setCmds({ &commands });
+	submit.runAndWait(_queue, _fence);
+	return m_bufferCopy->download(_size);
 }
 void VKBufferDevice::resetData(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
@@ -258,17 +268,18 @@ void VKBufferDevice::resetData(VkDeviceSize _size, VkQueue _queue, VkFence _fenc
 		return;
 	if (_size != 0)
 		resize(_size);
-	VkDeviceSize sss = m_size;
+	if (!m_buffer)
+		return;
 
 	LYJ_VK::VKCommandBufferBarrier cmdBufferBarrierSrc(
 		{ m_buffer },
 		VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 	LYJ_VK::VKCommandBufferBarrier cmdBufferBarrierDst(
 		{ m_buffer },
 		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	LYJ_VK::VKCommandFiller cmdFiller(m_buffer, sss);
+	LYJ_VK::VKCommandFiller cmdFiller(m_buffer, m_size);
 
 	LYJ_VK::VKImp vkImp(0);
 	vkImp.setCmds({ &cmdBufferBarrierSrc, &cmdFiller, &cmdBufferBarrierDst });
@@ -293,6 +304,7 @@ void VKBufferDevice::destroy(bool _bf, bool _mem)
 	{
 		vkDestroyBuffer(m_device, m_buffer, nullptr);
 		m_buffer = VK_NULL_HANDLE;
+		m_size = 0;
 		m_bufferInfo = VkDescriptorBufferInfo{};
 	}
 	if (m_memory && _mem)
@@ -321,8 +333,8 @@ void* VKBufferHost::hostPtr(bool _bWrite)
 			return nullptr;
 		}
 	}
-	if (!_bWrite && !(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-		invalidate(VK_WHOLE_SIZE, 0);
+	if (!_bWrite)
+		VK_CHECK_RESULT(invalidate());
 	return m_hostMapped;
 }
 void VKBufferHost::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
@@ -334,21 +346,13 @@ void VKBufferHost::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFen
 	if (dst == nullptr)
 		return;
 	memcpy(dst, _data, static_cast<size_t>(_size));
-	if (!(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-		flush(_size, 0);
-	// 调用方传了 fence 说明他要等“数据已可用”，这里提交一个空 batch 来 signal，
-	// 保持与 VKBufferDevice::upload(…, queue, fence) 相同的语义；
-	// 不传 fence 时就完全不产生任何 GPU 提交。
-	// 走 VKImp 而不是直接 vkQueueSubmit：同一队列的提交需要外部同步，VKImp 内部有队列锁。
-	if (_fence != VK_NULL_HANDLE && _queue != VK_NULL_HANDLE) {
-		VKImp submitImp(0);
-		submitImp.run(_queue, _fence);
-		submitImp.destroy();
-	}
+	VK_CHECK_RESULT(flush(_size));
+	if (_fence && _queue)
+		VKImp::signalFence(_queue, _fence);
 }
 void VKBufferHost::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
-	if (_data == nullptr || _size == 0)
+	if (_data == nullptr || _size == 0 || _size > m_size)
 		return;
 	const void* src = hostPtr(false);
 	if (src == nullptr)
@@ -368,8 +372,7 @@ void VKBufferHost::resetData(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 	if (dst == nullptr)
 		return;
 	memset(dst, 0, static_cast<size_t>(std::min(_size, m_size)));
-	if (!(m_memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-		flush(_size, 0);
+	VK_CHECK_RESULT(flush(std::min(_size, m_size)));
 }
 void VKBufferHost::releaseBufferCopy()
 {
@@ -390,6 +393,14 @@ VKBufferCompute::VKBufferCompute()
 }
 VKBufferCompute::~VKBufferCompute()
 {
+}
+
+VKBufferHostStorage::VKBufferHostStorage(bool preferCached)
+{
+	m_bufferUsageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	m_type = BUFFERTYPE::COMPUTE;
+	if (preferCached)
+		m_memoryPropertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 }
 
 VKBufferUniform::VKBufferUniform()
@@ -437,14 +448,16 @@ void VKBufferImage::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFe
 		std::cout << "need queue!" << std::endl;
 		return;
 	}
-	if (_data == nullptr)
+	if (_data == nullptr || _size < m_size)
 	{
-		std::cout << "need data!" << std::endl;
+		std::cout << "insufficient image data!" << std::endl;
 		return;
 	}
 	if (m_bufferCopy == nullptr)
 		m_bufferCopy.reset(new VKBufferTrans());
-	m_bufferCopy->upload(_size, _data);
+	m_bufferCopy->upload(m_size, _data);
+	if (!m_bufferCopy->getBuffer())
+		return;
 
 	// VKCommandTransfer 的 BUFFER2IMAGE 分支里已经插入了 UNDEFINED -> TRANSFER_DST_OPTIMAL 的布局转换，
 	// 这里不要再额外插一条（oldLayout 会被写成 UNDEFINED，而图像实际布局已不是它，属于非法用法）
@@ -461,23 +474,41 @@ void VKBufferImage::upload(VkDeviceSize _size, void* _data, VkQueue _queue, VkFe
 }
 void VKBufferImage::download(VkDeviceSize _size, void* _data, VkQueue _queue, VkFence _fence)
 {
-	std::cerr << "VKBufferImage::download(size, data) is not implemented, use download(size) instead\n";
+	if (_data) {
+		if (const void* src = download(_size, _queue, _fence))
+			memcpy(_data, src, static_cast<size_t>(m_size));
+	}
 }
 void* VKBufferImage::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence)
 {
-	if (_queue == VK_NULL_HANDLE)
-	{
-		std::cout << "need queue!" << std::endl;
+	VKCommandList commands;
+	if (!_queue || !appendDownload(commands, _size))
 		return nullptr;
-	}
+	VKImp submit(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+	submit.setCmds({ &commands });
+	submit.runAndWait(_queue, _fence);
+	return m_bufferCopy->download(m_size);
+}
+VKBufferTrans* VKBufferImage::appendDownload(VKCommandList& commands, VkDeviceSize size)
+{
+	if (!m_image || size < m_size)
+		return nullptr;
 	if (!m_bufferCopy)
-		m_bufferCopy.reset(new VKBufferDownload());
-	void* ret = m_bufferCopy->download(_size);
+		m_bufferCopy = std::make_shared<VKBufferDownload>();
+	m_bufferCopy->resize(m_size);
+	if (!m_bufferCopy->getBuffer())
+		return nullptr;
 
 	VkImageLayout imgLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	VkAccessFlags srcAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	if (m_type == BUFFERTYPE::SAMPLER && m_ownsImage) {
+		imgLayout = VK_IMAGE_LAYOUT_GENERAL;
+		srcAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		dstStage = srcStage;
+	}
 	if (m_type == BUFFERTYPE::DEPTH)
 	{
 		if (m_imageInfo.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -495,29 +526,21 @@ void* VKBufferImage::download(VkDeviceSize _size, VkQueue _queue, VkFence _fence
 			dstStage = srcStage;
 		}
 	}
-	LYJ_VK::VKCommandImageBarrier cmdImageBarrier1(
-		{ m_image },
-		{ m_subResourceRange },
-		srcAccess, VK_ACCESS_TRANSFER_READ_BIT,
-		imgLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
-	LYJ_VK::VKCommandBufferBarrier cmdBarrier2(
-		{ m_bufferCopy->getBuffer() },
+	const std::vector<VkImage> images{ m_image };
+	const std::vector<VkImageSubresourceRange> ranges{ m_subResourceRange };
+	commands.add(std::make_shared<VKCommandImageBarrier>(images, ranges,
+		srcAccess, VK_ACCESS_TRANSFER_READ_BIT, imgLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT));
+	commands.add(std::make_shared<VKCommandTransfer>(m_image, m_bufferCopy->getBuffer(),
+		VkExtent3D{ m_width, m_height, 1 }, m_subResourceRange));
+	commands.add(std::make_shared<VKCommandBufferBarrier>(std::vector<VkBuffer>{ m_bufferCopy->getBuffer() },
 		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-	LYJ_VK::VKCommandImageBarrier cmdImageBarrier2(
-		{ m_image },
-		{ m_subResourceRange },
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT));
+	commands.add(std::make_shared<VKCommandImageBarrier>(images, ranges,
 		VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, imgLayout,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage);
-	LYJ_VK::VKCommandTransfer cmdTransfer(m_image, m_bufferCopy->getBuffer(),
-		{ m_width, m_height, 1 }, m_subResourceRange);
-
-	LYJ_VK::VKImp vkImp(0);
-	vkImp.setCmds({ &cmdImageBarrier1, &cmdTransfer, &cmdBarrier2, &cmdImageBarrier2 });
-	vkImp.runAndWait(_queue, _fence);
-	return ret;
+		VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage));
+	return m_bufferCopy.get();
 }
 void VKBufferImage::invalidateBufferCopy(VkDeviceSize size)
 {
@@ -599,6 +622,10 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 	allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocInfo.allocationSize = memRequirements.size;
 	allocInfo.memoryTypeIndex = GetLYJVKInstance()->getMemoryTypeIndex(memRequirements.memoryTypeBits, m_memoryPropertyFlags);
+	if (allocInfo.memoryTypeIndex == UINT32_MAX) {
+		destroy();
+		throw std::runtime_error("No compatible Vulkan image memory type");
+	}
 	VK_CHECK_RESULT(vkAllocateMemory(m_device, &allocInfo, nullptr, &m_memory));
 	VK_CHECK_RESULT(vkBindImageMemory(m_device, m_image, m_memory, 0));
 
@@ -618,9 +645,9 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 		VkSamplerCreateInfo samplerCreateInfo{};
 		samplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 		samplerCreateInfo.maxAnisotropy = 1.f;
-		samplerCreateInfo.magFilter = VK_FILTER_LINEAR;
-		samplerCreateInfo.minFilter = VK_FILTER_LINEAR;
-		samplerCreateInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+		samplerCreateInfo.magFilter = m_type == BUFFERTYPE::DEPTH ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+		samplerCreateInfo.minFilter = samplerCreateInfo.magFilter;
+		samplerCreateInfo.mipmapMode = m_type == BUFFERTYPE::DEPTH ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR;
 		samplerCreateInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 		samplerCreateInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 		samplerCreateInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;

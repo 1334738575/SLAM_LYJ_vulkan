@@ -1,13 +1,15 @@
 #ifndef VULKAN_COMMON_H
 #define VULKAN_COMMON_H
 
-#include "VulkanConfig.h"
+#include <VulkanConfig.h>
 #include <vulkan/vulkan.hpp>
 #include <GLFW/glfw3.h>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <memory>
+#include <mutex>
 #include <iostream>
 #include <set>
 #include <algorithm>
@@ -44,6 +46,8 @@
 
 NSP_VULKAN_LYJ_BEGIN
 
+
+std::string shaderDirectory();
 
 inline VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
 	VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
@@ -150,12 +154,12 @@ public:
 	bool m_bValid = false;
 	std::vector<const char*> m_supportLayers;
 	std::vector<const char*> m_enableLayers;
-	VkDebugUtilsMessengerEXT m_debugMessenger;
+	VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
 
 	GLFWwindow* m_windows = nullptr;
 	const uint32_t m_width = 1600;
 	const uint32_t m_height = 1200;
-	VkSurfaceKHR m_surface;
+	VkSurfaceKHR m_surface = VK_NULL_HANDLE;
 	std::vector<VkQueueFamilyProperties> m_queueFamilies;
 	QueueFamilyIndices m_queueIndices;
 	std::vector<const char*> m_supportDeviceExtensions;
@@ -176,6 +180,13 @@ public:
 	VkCommandPool m_computeCommandPool;
 	std::vector<VkQueue> m_commandPoolQueues;
 	std::vector<VkCommandPool> m_commandPools;
+
+private:
+	bool m_ownsWindow = false;
+	// Keep the storage behind the public name pointers alive until reinitialization.
+	std::vector<VkExtensionProperties> m_instanceExtensions;
+	std::vector<VkLayerProperties> m_layers;
+	std::vector<VkExtensionProperties> m_deviceExtensions;
 };
 
 

@@ -1,6 +1,6 @@
 #include "VulkanSIFTMatcher.h"
 
-#include "VulkanConfig.h"
+#include "VulkanMatcherCommon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +9,8 @@
 #include <vector>
 
 NSP_VULKAN_LYJ_BEGIN
+
+using namespace matcher;
 
 namespace {
 
@@ -30,101 +32,16 @@ struct alignas(16) SIFTMatcherParams
 
 static_assert(sizeof(SIFTMatcherParams) == 128, "SIFT matcher UBO layout must match GLSL std140 layout");
 
-template <typename T>
-void destroyPtr(std::shared_ptr<T>& ptr)
-{
-	if (ptr) {
-		ptr->destroy();
-		ptr.reset();
-	}
-}
-
-bool ensureVulkan()
-{
-	auto* instance = GetLYJVKInstance();
-	if (instance->isInited())
-		return true;
-	return instance->init(false, nullptr, false) == VK_SUCCESS;
-}
-
-VkQueue getComputeQueue(unsigned int queueIndex)
-{
-	auto* instance = GetLYJVKInstance();
-	VkQueue queue = instance->getComputeQueue(static_cast<int>(queueIndex));
-	if (queue == VK_NULL_HANDLE)
-		queue = instance->getComputeQueue(0);
-	return queue;
-}
-
-template <typename T>
-void uploadPadded(VKBufferAbr& buffer, const T* data, size_t count, VkQueue queue,
-	VkFence fence = VK_NULL_HANDLE)
-{
-	if (count == 0)
-		return;
-	const size_t byteSize = count * sizeof(T);
-	if (byteSize % 64 == 0) {
-		buffer.upload(static_cast<VkDeviceSize>(byteSize), const_cast<T*>(data), queue, fence);
-		return;
-	}
-	const size_t paddedSize = (byteSize + 63) / 64 * 64;
-	static thread_local std::vector<unsigned char> upload;
-	upload.assign(paddedSize, 0);
-	std::memcpy(upload.data(), data, byteSize);
-	buffer.upload(static_cast<VkDeviceSize>(paddedSize), upload.data(), queue, fence);
-}
-
-void initializeComputeBuffer(std::shared_ptr<VKBufferCompute>& buffer, VkDeviceSize size)
-{
-	buffer.reset(new VKBufferCompute());
-	buffer->resize(size);
-}
-
-void setIdentity(std::array<float, 12>& transform)
-{
-	transform.fill(0.0f);
-	transform[0] = 1.0f;
-	transform[4] = 1.0f;
-	transform[8] = 1.0f;
-}
-
-void copyTransform(std::array<float, 12>& destination, const float* source)
-{
-	if (source)
-		std::copy(source, source + 12, destination.begin());
-}
-
-void makeTransformRows(float* rows, const std::array<float, 12>& transform)
-{
-	rows[0] = transform[0];
-	rows[1] = transform[3];
-	rows[2] = transform[6];
-	rows[3] = transform[9];
-	rows[4] = transform[1];
-	rows[5] = transform[4];
-	rows[6] = transform[7];
-	rows[7] = transform[10];
-	rows[8] = transform[2];
-	rows[9] = transform[5];
-	rows[10] = transform[8];
-	rows[11] = transform[11];
-}
-
-void waitFence(VKFence& fence)
-{
-	fence.wait();
-	fence.reset();
-}
-
-std::vector<float>& prepareDescriptors(int descriptorCount, const float* descriptors,
-	bool normalizeDescriptors, std::vector<float>& prepared)
+void uploadDescriptors(VKBufferDevice& buffer, int descriptorCount, const float* descriptors,
+	bool normalizeDescriptors, VkQueue queue)
 {
 	const size_t valueCount = static_cast<size_t>(descriptorCount) * VKSIFTDESCSIZE;
-	prepared.resize(valueCount);
 	if (!normalizeDescriptors) {
-		std::copy(descriptors, descriptors + valueCount, prepared.begin());
-		return prepared;
+		uploadValues(buffer, descriptors, valueCount, queue);
+		return;
 	}
+	static thread_local std::vector<float> prepared;
+	prepared.resize(valueCount);
 	for (int descriptorIndex = 0; descriptorIndex < descriptorCount; ++descriptorIndex) {
 		const float* source = descriptors + static_cast<size_t>(descriptorIndex) * VKSIFTDESCSIZE;
 		float* destination = prepared.data() + static_cast<size_t>(descriptorIndex) * VKSIFTDESCSIZE;
@@ -135,7 +52,7 @@ std::vector<float>& prepareDescriptors(int descriptorCount, const float* descrip
 		for (int i = 0; i < VKSIFTDESCSIZE; ++i)
 			destination[i] = source[i] * scale;
 	}
-	return prepared;
+	uploadValues(buffer, prepared.data(), valueCount, queue);
 }
 
 } // namespace
@@ -166,35 +83,14 @@ public:
 		makeTransformRows(params.Twc1Rows, cache.Twc1_);
 		makeTransformRows(params.Twc2Rows, cache.Twc2_);
 
-		// paramsBuffer_ 现在是 host-visible UBO，upload 只是一次 memcpy；
-		// 后面的 vkQueueSubmit 会保证主机写入对设备可见
 		cache.paramsBuffer_->upload(sizeof(params), &params, cache.queue_);
-		VKFence fence;
-		cache.matchBFImp_->run(cache.queue_, fence.ptr());
-		waitFence(fence);
+		cache.matchBFImp_->run(*cache.matchBFPipeline_, cache.queue_, cache.kpSz1_);
 		return true;
 	}
 
 	void downloadResult(SIFTMatcherCacheVK& cache, short* matched2to1, short* matched1to2)
 	{
-		if (!matched2to1 || cache.kpSz1_ <= 0)
-			return;
-		const size_t resultSize = static_cast<size_t>(cache.kpSz1_) * sizeof(int);
-		VKFence fence;
-		void* data = cache.match2to1Buffer_->download(resultSize, cache.queue_, fence.ptr());
-		if (!data)
-			return;
-		waitFence(fence);
-		cache.match2to1Buffer_->invalidateBufferCopy(resultSize);
-		const int* gpuMatches = static_cast<const int*>(data);
-		for (int i = 0; i < cache.kpSz1_; ++i) {
-			const int match = gpuMatches[i];
-			if (match < 0 || match >= cache.kpSz2_)
-				continue;
-			matched2to1[i] = static_cast<short>(match);
-			if (matched1to2 && matched1to2[match] == -1)
-				matched1to2[match] = static_cast<short>(i);
-		}
+		downloadMatches(*cache.match2to1Buffer_, cache.kpSz1_, cache.kpSz2_, matched2to1, matched1to2);
 	}
 
 private:
@@ -216,7 +112,7 @@ private:
 	{
 		if (cache.matchBFPipeline_)
 			return;
-		const std::string path = std::string(VULKAN_LYJ_HOME_PATH) + "/shader/sift/matchBF.comp.spv";
+		const std::string path = shaderDirectory() + "/sift/matchBF.comp.spv";
 		cache.matchBFPipeline_.reset(new VKPipelineCompute(path));
 		cache.matchBFPipeline_->setBufferBinding(0, cache.paramsBuffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(1, cache.descs1Buffer_.get());
@@ -224,10 +120,8 @@ private:
 		cache.matchBFPipeline_->setBufferBinding(3, cache.Pcs1Buffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(4, cache.Pcs2Buffer_.get());
 		cache.matchBFPipeline_->setBufferBinding(5, cache.match2to1Buffer_.get());
-		cache.matchBFPipeline_->setRunKernel(VKSIFTKPSIZE, 1, 1, 256, 1, 1);
 		VK_CHECK_RESULT(cache.matchBFPipeline_->build());
-		cache.matchBFImp_.reset(new VKImp(0));
-		cache.matchBFImp_->setCmds({ cache.matchBFPipeline_.get() });
+		cache.matchBFImp_ = std::make_shared<MatcherDispatch>();
 	}
 };
 
@@ -261,7 +155,8 @@ void SIFTMatcherCacheVK::init(unsigned int queueIndex)
 	initializeComputeBuffer(descs2Buffer_, VKSIFTKPSIZE * VKSIFTDESCSIZE * sizeof(float));
 	initializeComputeBuffer(Pcs1Buffer_, VKSIFTKPSIZE * 3 * sizeof(float));
 	initializeComputeBuffer(Pcs2Buffer_, VKSIFTKPSIZE * 3 * sizeof(float));
-	initializeComputeBuffer(match2to1Buffer_, VKSIFTKPSIZE * sizeof(int));
+	match2to1Buffer_ = std::make_shared<VKBufferHostStorage>(true);
+	match2to1Buffer_->resize(VKSIFTKPSIZE * sizeof(int));
 }
 
 void SIFTMatcherCacheVK::release()
@@ -293,12 +188,8 @@ void SIFTMatcherCacheVK::upload1(int kpSize, const float* Twc, const float* desc
 	if (kpSz1_ == 0 || queue_ == VK_NULL_HANDLE)
 		return;
 	if (Pcs)
-		uploadPadded(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
-	static thread_local std::vector<float> prepared;
-	prepareDescriptors(kpSz1_, descriptors, normalizeDescriptors, prepared);
-	VKFence fence;
-	uploadPadded(*descs1Buffer_, prepared.data(), prepared.size(), queue_, fence.ptr());
-	waitFence(fence);
+		uploadValues(*Pcs1Buffer_, Pcs, static_cast<size_t>(kpSz1_) * 3, queue_);
+	uploadDescriptors(*descs1Buffer_, kpSz1_, descriptors, normalizeDescriptors, queue_);
 }
 
 void SIFTMatcherCacheVK::upload2(int kpSize, const float* Twc, const float* descriptors,
@@ -311,12 +202,8 @@ void SIFTMatcherCacheVK::upload2(int kpSize, const float* Twc, const float* desc
 	if (kpSz2_ == 0 || queue_ == VK_NULL_HANDLE)
 		return;
 	if (Pcs)
-		uploadPadded(*Pcs2Buffer_, Pcs, static_cast<size_t>(kpSz2_) * 3, queue_);
-	static thread_local std::vector<float> prepared;
-	prepareDescriptors(kpSz2_, descriptors, normalizeDescriptors, prepared);
-	VKFence fence;
-	uploadPadded(*descs2Buffer_, prepared.data(), prepared.size(), queue_, fence.ptr());
-	waitFence(fence);
+		uploadValues(*Pcs2Buffer_, Pcs, static_cast<size_t>(kpSz2_) * 3, queue_);
+	uploadDescriptors(*descs2Buffer_, kpSz2_, descriptors, normalizeDescriptors, queue_);
 }
 
 void SIFTMatcherCacheVK::upload1(int kpSize, const float* descriptors, bool normalizeDescriptors)

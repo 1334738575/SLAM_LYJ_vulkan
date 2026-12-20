@@ -107,6 +107,16 @@ int main()
 		}
 	}
 
+	// Empty cells must drop candidates left in the packed grid by the preceding upload.
+	std::fill(featureGridSizes.begin(), featureGridSizes.end(), 0);
+	cache.upload2(3, Tcw2, identity, featureGrid.data(), featureGridSizes.data(), nullptr, descriptors2.data());
+	LYJ_VK::matchFVK(matcher, cache, forward, reverse, 64, 0.8f, 0, 0, 1.0f);
+	if (std::any_of(forward, forward + 3, [](short result) { return result != -1; })) {
+		std::cerr << "empty grid retained a candidate" << std::endl;
+		LYJ_VK::releaseMatcherVK(matcher);
+		return 8;
+	}
+
 	const float worldPoints1[9] = {
 		0.0f, 0.0f, 1.0f,
 		0.0f, 0.0f, 1.0f,
