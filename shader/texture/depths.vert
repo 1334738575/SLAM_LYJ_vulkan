@@ -22,8 +22,14 @@ out gl_PerVertex
 
 void main() 
 {
-	gl_Position.x = (uvds.x - ubo.halfW) / ubo.halfW;
-	gl_Position.y = (uvds.y - ubo.halfH) / ubo.halfH;
-	gl_Position.z = uvds.z / ubo.maxD;
-	gl_Position.w = 1.0f;
+	// Emit a proper homogeneous clip-space position: w = camera-space z.
+	// With w = 1 the hardware only clips the already-divided NDC position,
+	// so vertices behind the camera plane (z <= 0, they occur when the
+	// camera is inside the mesh) kept their mirrored projection and the
+	// triangles crossing z = 0 smeared across the whole depth image.
+	// Dividing by w in the clipper gives the correct near-plane clipping.
+	gl_Position.x = (uvds.x - ubo.halfW) / ubo.halfW * uvds.z;
+	gl_Position.y = (uvds.y - ubo.halfH) / ubo.halfH * uvds.z;
+	gl_Position.z = uvds.z / ubo.maxD * uvds.z;
+	gl_Position.w = uvds.z;
 }
