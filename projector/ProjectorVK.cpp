@@ -50,6 +50,22 @@ namespace {
             std::fill_n(compute.distortion, 4, 0.0f);
         graph.halfW = w / 2.0f;
         graph.halfH = h / 2.0f;
+        graph.fx = camera[0];
+        graph.fy = camera[1];
+        graph.cx = camera[2];
+        graph.cy = camera[3];
+        graph.cameraModel = static_cast<uint32_t>(model);
+        if (model == CameraModel::Fisheye)
+        {
+            graph.k1 = camera[4];
+            graph.k2 = camera[5];
+            graph.k3 = camera[6];
+            graph.k4 = camera[7];
+        }
+        else
+        {
+            graph.k1 = graph.k2 = graph.k3 = graph.k4 = 0.0f;
+        }
     }
 
     void buildProjectorCache(ProjectorVK& projector, ProjectorCacheVK& cache, int w, int h)
@@ -87,12 +103,25 @@ namespace {
         setDispatchSize(*cache.comTransN, projector.fSize);
         VK_CHECK_RESULT(cache.comTransN->build());
 
+        // Per-face camera-space plane offset d = n_cam . p_cam(vertex a) used by
+        // the per-pixel ray-plane depth (matches the CUDA projector).
+        cache.comTransD.reset(new LYJ_VK::VKPipelineCompute(shaderDirectory() + "/compute/transformFaceD.comp.spv"));
+        cache.comTransD->setBufferBinding(0, cache.uboCom.get());
+        cache.comTransD->setBufferBinding(1, projector.PwsBuffer.get());
+        cache.comTransD->setBufferBinding(2, projector.fnsBuffer.get());
+        cache.comTransD->setBufferBinding(3, cache.TBuffer.get());
+        cache.comTransD->setBufferBinding(4, projector.fsBuffer.get());
+        cache.comTransD->setBufferBinding(5, cache.faceDBuffer.get());
+        setDispatchSize(*cache.comTransD, projector.fSize);
+        VK_CHECK_RESULT(cache.comTransD->build());
+
         cache.graphDepth.reset(new LYJ_VK::VKPipelineGraphics(shaderDirectory() + "/texture/depths.vert.spv", shaderDirectory() + "/texture/depths.frag.spv", 1));
         cache.graphDepth->setBufferBinding(0, cache.uboGraph.get());
         cache.graphDepth->setBufferBinding(1, cache.fncsBuffer.get());
         cache.graphDepth->setBufferBinding(2, cache.selectedFaceIdsBuffer.get());
         cache.graphDepth->setBufferBinding(3, projector.fsBuffer.get());
         cache.graphDepth->setBufferBinding(4, cache.pointMaskBuffer.get());
+        cache.graphDepth->setBufferBinding(5, cache.faceDBuffer.get());
         cache.graphDepth->setVertexBuffer(cache.uvPsBuffer.get(), projector.PSize, classResolver);
         cache.graphDepth->setIndexBuffer(projector.fsBuffer.get(), projector.fSize * 3);
         cache.graphDepth->setImage(0, 0, cache.fIdsImgBuffer);
@@ -176,8 +205,9 @@ namespace {
         }
         commands.add(cache.comTransV);
         commands.add(cache.comTransN);
+        commands.add(cache.comTransD);
         commands.add(std::make_shared<VKCommandBufferBarrier>(
-            std::vector<VkBuffer>{ cache.uvPsBuffer->getBuffer(), cache.fncsBuffer->getBuffer() },
+            std::vector<VkBuffer>{ cache.uvPsBuffer->getBuffer(), cache.fncsBuffer->getBuffer(), cache.faceDBuffer->getBuffer() },
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
@@ -419,6 +449,8 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     uvPsBuffer->resize(PBufferSize);
     fncsBuffer.reset(new LYJ_VK::VKBufferCompute());
     fncsBuffer->resize(fBufferSize);
+    faceDBuffer.reset(new LYJ_VK::VKBufferCompute());
+    faceDBuffer->resize(fBufferSize);
 
     PValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
     fValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
@@ -457,6 +489,7 @@ void ProjectorCacheVK::release()
     destroyPtr(uboGraph);
     destroyPtr(uvPsBuffer);
     destroyPtr(fncsBuffer);
+    destroyPtr(faceDBuffer);
     destroyPtr(PValidsBuffer);
     destroyPtr(fValidsBuffer);
     destroyPtr(selectedFaceIdsBuffer);

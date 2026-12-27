@@ -22,12 +22,17 @@ out gl_PerVertex
 
 void main() 
 {
-	// Emit a proper homogeneous clip-space position: w = camera-space z.
-	// With w = 1 the hardware only clips the already-divided NDC position,
-	// so vertices behind the camera plane (z <= 0, they occur when the
-	// camera is inside the mesh) kept their mirrored projection and the
-	// triangles crossing z = 0 smeared across the whole depth image.
-	// Dividing by w in the clipper gives the correct near-plane clipping.
+	// CPU ray-cast (MeshKeypointDepth / fisheye_geometry::unproject) is the
+	// reference.  A triangle with a vertex behind the camera plane (z <= 0)
+	// folds in the nonlinear fisheye projection and pollutes the depth image,
+	// so drop the whole primitive (same as the CUDA rasterizer's z <= 0 test).
+	// NaN in the clip position makes the rasterizer discard the triangle.
+	// Triangles fully in front are clipped in homogeneous space (w = z), which
+	// matches the pinhole projective case exactly.
+	if (uvds.z <= 0.0) {
+		gl_Position = vec4(uintBitsToFloat(0x7fc00000u));
+		return;
+	}
 	gl_Position.x = (uvds.x - ubo.halfW) / ubo.halfW * uvds.z;
 	gl_Position.y = (uvds.y - ubo.halfH) / ubo.halfH * uvds.z;
 	gl_Position.z = uvds.z / ubo.maxD * uvds.z;

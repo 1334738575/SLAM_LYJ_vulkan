@@ -44,6 +44,19 @@ struct UBOProjectGraph
     uint32_t usePointIds;
     float minD;
     uint32_t padding2;
+    // camera model + intrinsics for the per-pixel fisheye ray (CUDA-style depth)
+    float fx;
+    float fy;
+    float cx;
+    float cy;
+    float k1;
+    float k2;
+    float k3;
+    float k4;
+    uint32_t cameraModel;
+    uint32_t pad3;
+    uint32_t pad4;
+    uint32_t pad5;
 };
 
 
@@ -78,6 +91,7 @@ public:
     std::shared_ptr<LYJ_VK::VKBufferUniform> uboGraph;
     std::shared_ptr<LYJ_VK::VKBufferCompute> uvPsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fncsBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferCompute> faceDBuffer;   // per-face camera-space plane offset
 
     std::shared_ptr<LYJ_VK::VKBufferCompute> PValidsBuffer;
     std::shared_ptr<LYJ_VK::VKBufferCompute> fValidsBuffer;
@@ -119,6 +133,7 @@ public:
     //shader
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransV;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransN;
+    std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransD;
     std::shared_ptr<LYJ_VK::VKPipelineGraphics> graphDepth;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckV;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckF;

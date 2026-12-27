@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) uniform UBO
+{
+    uint vSize; uint fSize;
+    float fx; float fy; float cx; float cy;
+    uint vStep; uint fStep; uint w; uint h;
+    float detd; float maxD; float minD; float csTh;
+    uint dStep; uint projectFSize; uint projectFStep; uint useFaceIds;
+    uint projectPSize; uint projectPStep; uint usePointIds;
+    uint cameraModel; uint padding0; uint padding1;
+    vec4 distortion;
+} ubo;
+
+layout(binding = 1) buffer Pw { float Pws[]; };
+layout(binding = 2) buffer Nw { float nws[]; };
+layout(binding = 3) buffer TB { float T[]; };
+layout(binding = 4) buffer Faces { uint faces[]; };
+layout(binding = 5) buffer FD { float faceD[]; };
+
+void main()
+{
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < ubo.fSize; i += stride)
+    {
+        vec3 nw = vec3(nws[i * 3 + 0], nws[i * 3 + 1], nws[i * 3 + 2]);
+        vec3 nc = vec3(
+            T[0] * nw.x + T[3] * nw.y + T[6] * nw.z,
+            T[1] * nw.x + T[4] * nw.y + T[7] * nw.z,
+            T[2] * nw.x + T[5] * nw.y + T[8] * nw.z);
+        uint a = faces[i * 3 + 0];
+        vec3 pw = vec3(Pws[a * 3 + 0], Pws[a * 3 + 1], Pws[a * 3 + 2]);
+        vec3 pc = vec3(
+            T[0] * pw.x + T[3] * pw.y + T[6] * pw.z + T[9],
+            T[1] * pw.x + T[4] * pw.y + T[7] * pw.z + T[10],
+            T[2] * pw.x + T[5] * pw.y + T[8] * pw.z + T[11]);
+        faceD[i] = dot(nc, pc);
+    }
+}
