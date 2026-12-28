@@ -65,6 +65,20 @@ VULKAN_LYJ_API void projectVK(ProVKHandle handle, ProVKCacheHandle cacheHandle, 
 	pro->project(*cache, Tcw, depths, fIds, allVisiblePIds, allVisibleFIds, minD, maxD, csTh, detDTh, faceIds, pointIds);
 }
 
+VULKAN_LYJ_API void projectVKPoints(ProVKHandle handle, ProVKCacheHandle cacheHandle,
+	float* Tcw, const int* pixelIndices, int pixelCount,
+	float* depths, unsigned int* fIds,
+	float minD, float maxD, float csTh, float detDTh,
+	std::vector<uint32_t>* faceIds)
+{
+	if (!handle || !cacheHandle)
+		return;
+	ProjectorVK* pro = (ProjectorVK*)handle;
+	ProjectorCacheVK* cache = (ProjectorCacheVK*)cacheHandle;
+	pro->project(*cache, Tcw, nullptr, nullptr, nullptr, nullptr, minD, maxD, csTh, detDTh,
+		faceIds, nullptr, pixelIndices, pixelCount, depths, fIds);
+}
+
 VULKAN_LYJ_API void releaseVK(ProVKHandle handle)
 {
 	if (!handle)

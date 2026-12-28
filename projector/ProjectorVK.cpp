@@ -580,11 +580,15 @@ bool ProjectorVK::setCamera(ProjectorCacheVK& cache, const float* camParams, int
 
 void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, unsigned int* fIds,
     char* allVisiblePIds, char* allVisibleFIds, float minD, float maxD, float csTh, float detDTh,
-    std::vector<uint32_t>* faceIds, std::vector<uint32_t>* pointIds)
+    std::vector<uint32_t>* faceIds, std::vector<uint32_t>* pointIds,
+    const int* samplePixels, int sampleCount, float* sampleDepths, unsigned int* sampleFIds)
 {
     LYJ_PROFILE_SCOPE("project total");
+    const bool sparseSample = samplePixels != nullptr && sampleCount > 0 &&
+        sampleDepths != nullptr && sampleFIds != nullptr;
     const uint32_t outputs = (depths ? Depth : 0) | (fIds ? FaceIds : 0) |
-        (allVisiblePIds ? VisiblePoints : 0) | (allVisibleFIds ? VisibleFaces : 0);
+        (allVisiblePIds ? VisiblePoints : 0) | (allVisibleFIds ? VisibleFaces : 0) |
+        (sparseSample ? static_cast<uint32_t>(Depth | FaceIds) : 0u);
     if (!outputs || !Tcw || !PwsBuffer || !cache.queue || !cache.fence_)
         return;
     if (!cache.built_ || cache.boundVertices.lock() != PwsBuffer)
@@ -630,6 +634,97 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
         cache.submission->run(cache.queue, fence.ptr());
         fence.wait();
         fence.reset();
+    }
+    if (sparseSample)
+    {
+        // Sparse readback: the depth / faceId images were rendered on the GPU
+        // but only the requested pixel positions are read on the host.  The
+        // staging buffer already holds the full image (device-side copy made
+        // by appendDownload); map it and pick the pixels instead of
+        // memcpy-ing and converting the whole image on the CPU.
+        const uint32_t w = cache.uboComCPU_.w;
+        const uint32_t h = cache.uboComCPU_.h;
+        const uint64_t pixelCount = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        float* depthStage = nullptr;
+        unsigned int* idStage = nullptr;
+        if (cache.depthReadback)
+            depthStage = static_cast<float*>(cache.depthReadback->download(cache.depthsImgBuffer->getSize()));
+        if (cache.faceIdReadback)
+            idStage = static_cast<unsigned int*>(cache.faceIdReadback->download(cache.fIdsBufferSize));
+        const float maxD = cache.uboComCPU_.maxD;
+        for (int k = 0; k < sampleCount; ++k)
+        {
+            const long long index = static_cast<long long>(samplePixels[k]);
+            float outDepth = FLT_MAX;
+            unsigned int outId = UINT_MAX;
+            if (index >= 0 && static_cast<uint64_t>(index) < pixelCount)
+            {
+                const uint32_t i = static_cast<uint32_t>(index);
+                if (depthStage)
+                {
+                    const float d = depthStage[i];
+                    if (d != FLT_MAX && d != 0.0f && d != 1.0f && std::isfinite(d))
+                        outDepth = d * maxD;
+                }
+                if (idStage)
+                {
+                    const unsigned int rawId = idStage[i];
+                    if (rawId != UINT_MAX && rawId != 0)
+                    {
+                        if (useFaceIds)
+                        {
+                            const uint32_t selectedId = rawId - 1;
+                            if (selectedId < cache.selectedFaceIds_.size())
+                                outId = cache.selectedFaceIds_[selectedId];
+                        }
+                        else
+                        {
+                            outId = rawId - 1;
+                        }
+                    }
+                }
+            }
+            sampleDepths[k] = outDepth;
+            sampleFIds[k] = outId;
+        }
+        // erodeDepthEdges() in the dense path invalidates depth pixels near the
+        // valid-depth boundary: 10x10 erosion, one iteration, anchor (5,5),
+        // border ignored.  Replicate it for the sampled pixels only.
+        if (depthStage)
+        {
+            for (int k = 0; k < sampleCount; ++k)
+            {
+                if (sampleDepths[k] == FLT_MAX)
+                    continue;
+                const int sx = samplePixels[k] % static_cast<int>(w);
+                const int sy = samplePixels[k] / static_cast<int>(w);
+                bool valid = true;
+                for (int dy = -5; dy <= 4 && valid; ++dy)
+                {
+                    const int yy = sy + dy;
+                    if (yy < 0 || yy >= static_cast<int>(h))
+                        continue;
+                    for (int dx = -5; dx <= 4; ++dx)
+                    {
+                        const int xx = sx + dx;
+                        if (xx < 0 || xx >= static_cast<int>(w))
+                            continue;
+                        const float d = depthStage[static_cast<size_t>(yy) * w + static_cast<size_t>(xx)];
+                        if (!(d != FLT_MAX && d != 0.0f && d != 1.0f && std::isfinite(d)))
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (!valid)
+                {
+                    sampleDepths[k] = FLT_MAX;
+                    sampleFIds[k] = UINT_MAX;
+                }
+            }
+        }
+        return;
     }
     {
         LYJ_PROFILE_SCOPE("download memcpy");

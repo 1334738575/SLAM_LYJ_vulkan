@@ -167,7 +167,13 @@ public:
         float* depths, unsigned int* fIds, char* allVisiblePIds, char* allVisibleFIds,
         float minD = 0, float maxD = FLT_MAX, float csTh = 0, float detDTh = 1,
         std::vector<uint32_t>* faceIds = nullptr,
-        std::vector<uint32_t>* pointIds = nullptr);
+        std::vector<uint32_t>* pointIds = nullptr,
+        // Sparse readback: when samplePixels != nullptr only these pixel
+        // indices are transferred to the host (sampleDepths / sampleFIds);
+        // the full depth / faceId arrays are not written.  Used by the
+        // texture-mesh joint optimizer to fetch just the keypoint depths.
+        const int* samplePixels = nullptr, int sampleCount = 0,
+        float* sampleDepths = nullptr, unsigned int* sampleFIds = nullptr);
 
     void release();
 

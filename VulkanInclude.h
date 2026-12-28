@@ -30,6 +30,13 @@ VULKAN_LYJ_API void projectVK(ProVKHandle handle, ProVKCacheHandle cacheHandle,
 	float minD, float maxD, float csTh = 0, float detDTh = 1,
 	std::vector<uint32_t>* faceIds = nullptr,
 	std::vector<uint32_t>* pointIds = nullptr);
+// Sparse projection: project only the given face subset (nullptr = all faces)
+// and return depth / faceId only for the requested pixel indices.
+VULKAN_LYJ_API void projectVKPoints(ProVKHandle handle, ProVKCacheHandle cacheHandle,
+	float* Tcw, const int* pixelIndices, int pixelCount,
+	float* depths, unsigned int* fIds,
+	float minD, float maxD, float csTh = 0, float detDTh = 1,
+	std::vector<uint32_t>* faceIds = nullptr);
 VULKAN_LYJ_API void releaseVK(ProVKHandle handle);
 
 typedef void* MatchVKHandle;
