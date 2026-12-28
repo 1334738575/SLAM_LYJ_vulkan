@@ -196,7 +196,6 @@ VkResult VKInstance::createInstance()
 	std::vector<const char*> neededInstanceExtensions;
 	if (m_bGlfw)
 	{
-		// 交给 GLFW 决定平台 surface 扩展（Windows 为 VK_KHR_win32_surface，Linux 为 xcb 等）
 		uint32_t glfwExtensionCount = 0;
 		const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
 		if (glfwExtensions != nullptr && glfwExtensionCount > 0) {
@@ -204,7 +203,13 @@ VkResult VKInstance::createInstance()
 		}
 		else {
 			neededInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+#if defined(_WIN32)
 			neededInstanceExtensions.push_back("VK_KHR_win32_surface");
+#elif defined(__APPLE__)
+			neededInstanceExtensions.push_back("VK_EXT_metal_surface");
+#elif defined(__linux__)
+			neededInstanceExtensions.push_back("VK_KHR_xcb_surface");
+#endif
 		}
 	}
 	uint32_t extCount = 0;
@@ -221,6 +226,14 @@ VkResult VKInstance::createInstance()
 			return strcmp(_v1, _ext) == 0;
 			}) != m_supportInstanceExtensions.end();
 		};
+	auto enableSupportedInstanceExtension = [&](const char* _ext) {
+		if (!isSupported(_ext))
+			return false;
+		if (std::find_if(m_enableInstanceExtensions.begin(), m_enableInstanceExtensions.end(),
+			[&](const char* _v1) { return strcmp(_v1, _ext) == 0; }) == m_enableInstanceExtensions.end())
+			m_enableInstanceExtensions.push_back(_ext);
+		return true;
+		};
 	for (const char* enabledExtension : neededInstanceExtensions)
 	{
 		// Output message if requested extension is not available
@@ -230,6 +243,13 @@ VkResult VKInstance::createInstance()
 		}
 		m_enableInstanceExtensions.push_back(enabledExtension);
 	}
+#if defined(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
+	if (enableSupportedInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+		createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
+#if defined(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)
+	enableSupportedInstanceExtension(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+#endif
 	//if (m_bValid || std::find(m_supportInstanceExtensions.begin(), m_supportInstanceExtensions.end(), VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != m_supportInstanceExtensions.end()) {
 	const bool debugUtilsAvailable = isSupported(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	if (m_bValid && !debugUtilsAvailable)
@@ -377,8 +397,7 @@ VkResult VKInstance::createPhysicalDevice()
 		vkGetPhysicalDeviceFeatures(device, &devFeature);
 		vkGetPhysicalDeviceMemoryProperties(device, &memProperties);
 
-		bool ret = devFeature.geometryShader &&
-			indices.isCompleteGraphic() && indices.isCompleteCompute() &&
+		bool ret = indices.isCompleteGraphic() && indices.isCompleteCompute() &&
 			(!m_bGlfw || (extensionsSupported && swapChainAdequate && indices.isCompletePresent()));
 		if (!ret)
 			return false;
@@ -437,6 +456,17 @@ VkResult VKInstance::createPhysicalDevice()
 	m_memProperties = bestCandidate.memProperties;
 	m_devFeature = bestCandidate.devFeature;
 	m_devProperties = bestCandidate.devProperties;
+	constexpr const char* portabilitySubset = "VK_KHR_portability_subset";
+	const bool supportsPortabilitySubset = std::any_of(m_supportDeviceExtensions.begin(),
+		m_supportDeviceExtensions.end(), [&](const char* _ext) {
+			return strcmp(_ext, portabilitySubset) == 0;
+		});
+	const bool enablesPortabilitySubset = std::any_of(m_enableDeviceExtensions.begin(),
+		m_enableDeviceExtensions.end(), [&](const char* _ext) {
+			return strcmp(_ext, portabilitySubset) == 0;
+		});
+	if (supportsPortabilitySubset && !enablesPortabilitySubset)
+		m_enableDeviceExtensions.push_back(portabilitySubset);
 	return VK_SUCCESS;
 }
 VkResult VKInstance::createDeviceAndQueue()
