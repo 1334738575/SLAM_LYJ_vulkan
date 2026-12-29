@@ -33,8 +33,11 @@ void main()
 		gl_Position = vec4(uintBitsToFloat(0x7fc00000u));
 		return;
 	}
-	gl_Position.x = (uvds.x - ubo.halfW) / ubo.halfW * uvds.z;
-	gl_Position.y = (uvds.y - ubo.halfH) / ubo.halfH * uvds.z;
+	// Pixel (u, v) must be sampled at image coordinate (u, v), matching the
+	// CUDA rasterizer and the CPU camera model.  Vulkan rasterizes at pixel
+	// centers (u + 0.5, v + 0.5), so shift the projected vertex by half a pixel.
+	gl_Position.x = (uvds.x + 0.5 - ubo.halfW) / ubo.halfW * uvds.z;
+	gl_Position.y = (uvds.y + 0.5 - ubo.halfH) / ubo.halfH * uvds.z;
 	gl_Position.z = uvds.z / ubo.maxD * uvds.z;
 	gl_Position.w = uvds.z;
 }

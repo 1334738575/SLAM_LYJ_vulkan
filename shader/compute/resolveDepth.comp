@@ -1,0 +1,81 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform UBO
+{
+    uint vSize;
+    uint fSize;
+    float fx;
+    float fy;
+    float cx;
+    float cy;
+    uint vStep;
+    uint fStep;
+    uint w;
+    uint h;
+    float detd;
+    float maxD;
+    float minD;
+    float csTh;
+    uint dStep;
+    uint projectFSize;
+    uint projectFStep;
+    uint useFaceIds;
+    uint projectPSize;
+    uint projectPStep;
+    uint usePointIds;
+    uint padding;
+} ubo;
+
+layout(binding = 1) uniform sampler2D depthTex;
+layout(binding = 2) uniform usampler2D fIdTex;
+
+layout(binding = 3) buffer NormalData
+{
+    float fncs[];
+};
+
+layout(binding = 4) buffer FaceIdData
+{
+    uint faceIds[];
+};
+
+layout(binding = 5) buffer DepthOut
+{
+    float depths[];
+};
+
+layout(binding = 6) buffer FaceIdOut
+{
+    uint fIds[];
+};
+
+void main()
+{
+    const uint pixelCount = ubo.w * ubo.h;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < pixelCount; i += stride) {
+        uint x = i % ubo.w;
+        uint y = i / ubo.w;
+        ivec2 coord = ivec2(int(x), int(y));
+
+        // The rasterizer already resolved depth occlusion: the fId image holds
+        // the closest face, independent of its normal.  Apply the normal filter
+        // afterwards so a nearer back-facing face still occludes what is behind
+        // it, matching the CUDA projector.
+        uint rawId = texelFetch(fIdTex, coord, 0).r;
+        float normalizedDepth = texelFetch(depthTex, coord, 0).r;
+        float outDepth = 3.402823466e+38;
+        uint outFid = 0xffffffffu;
+        if (rawId != 0u && normalizedDepth > 0.0 && normalizedDepth < 1.0) {
+            uint primitive = rawId - 1u;
+            uint fid = ubo.useFaceIds != 0u ? faceIds[primitive] : primitive;
+            if (fid < ubo.fSize && fncs[fid * 3u + 2u] < ubo.csTh) {
+                outDepth = normalizedDepth * ubo.maxD;
+                outFid = fid;
+            }
+        }
+        depths[i] = outDepth;
+        fIds[i] = outFid;
+    }
+}

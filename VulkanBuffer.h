@@ -20,6 +20,7 @@ public:
 		VERTEX,
 		INDEX,
 		COLOR,
+		COLOR_SAMPLER,
 		SAMPLER,
 		DEPTH
 	};
@@ -325,6 +326,13 @@ public:
 		uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step,
 		IMAGEVALUETYPE _imageValueType);
 	~VKBufferColorImage();
+};
+
+class VULKAN_LYJ_API VKBufferColorSamplerImage : public VKBufferImage
+{
+public:
+	VKBufferColorSamplerImage(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step, IMAGEVALUETYPE _imageValueType);
+	~VKBufferColorSamplerImage();
 };
 
 class VULKAN_LYJ_API VKBufferSamplerImage : public VKBufferImage

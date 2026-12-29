@@ -130,6 +130,18 @@ namespace {
 
         auto depthImage = cache.graphDepth->getDepthImage();
         depthImage->getImageInfo()->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        cache.fIdsImgBuffer->getImageInfo()->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        cache.comResolveDepth.reset(new LYJ_VK::VKPipelineCompute(shaderDirectory() + "/compute/resolveDepth.comp.spv"));
+        cache.comResolveDepth->setBufferBinding(0, cache.uboCom.get());
+        cache.comResolveDepth->setBufferBinding(1, cache.depthsImgBuffer.get());
+        cache.comResolveDepth->setBufferBinding(2, cache.fIdsImgBuffer.get());
+        cache.comResolveDepth->setBufferBinding(3, cache.fncsBuffer.get());
+        cache.comResolveDepth->setBufferBinding(4, cache.selectedFaceIdsBuffer.get());
+        cache.comResolveDepth->setBufferBinding(5, cache.resolvedDepthsBuffer.get());
+        cache.comResolveDepth->setBufferBinding(6, cache.resolvedFIdsBuffer.get());
+        setDispatchSize(*cache.comResolveDepth, static_cast<uint32_t>(w) * static_cast<uint32_t>(h));
+        VK_CHECK_RESULT(cache.comResolveDepth->build());
 
         cache.submission = std::make_shared<VKImp>(0);
         cache.boundVertices = projector.PwsBuffer;
@@ -151,12 +163,16 @@ namespace {
             points = std::make_shared<VKPipelineCompute>(shaderDirectory() + "/compute/" + shader);
             points->setBufferBinding(0, cache.uboCom.get());
             points->setBufferBinding(1, cache.uvPsBuffer.get());
-            points->setBufferBinding(2, cache.depthsImgBuffer.get());
+            points->setBufferBinding(2, cache.resolvedDepthsBuffer.get());
             points->setBufferBinding(3, cache.PValidsBuffer.get());
             if (selected) {
                 points->setBufferBinding(4, projector.fsBuffer.get());
                 points->setBufferBinding(5, cache.selectedFaceIdsBuffer.get());
                 points->setBufferBinding(6, cache.selectedPointIdsBuffer.get());
+                points->setBufferBinding(7, cache.resolvedFIdsBuffer.get());
+            }
+            else {
+                points->setBufferBinding(4, cache.resolvedFIdsBuffer.get());
             }
             VK_CHECK_RESULT(points->build());
         }
@@ -219,6 +235,19 @@ namespace {
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+        const auto& faceIdImage = cache.fIdsImgBuffer;
+        commands.add(std::make_shared<VKCommandImageBarrier>(
+            std::vector<VkImage>{ faceIdImage->getImage() }, std::vector<VkImageSubresourceRange>{ faceIdImage->getSubresource() },
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+        commands.add(cache.comResolveDepth);
+        commands.add(std::make_shared<VKCommandBufferBarrier>(
+            std::vector<VkBuffer>{ cache.resolvedDepthsBuffer->getBuffer(), cache.resolvedFIdsBuffer->getBuffer() },
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
 
         if (checkVisibility) {
             commands.add(std::make_shared<VKCommandMemoryBarrier>(
@@ -248,8 +277,8 @@ namespace {
         if (checkFaces)
             cache.fValids_.resize(cache.fSize_);
 
-        cache.depthReadback = (outputs & Depth) ? depth->appendDownload(commands, depth->getSize()) : nullptr;
-        cache.faceIdReadback = (outputs & FaceIds) ? cache.fIdsImgBuffer->appendDownload(commands, cache.fIdsBufferSize) : nullptr;
+        cache.depthReadback = (outputs & Depth) ? cache.resolvedDepthsBuffer->appendDownload(commands, cache.resolvedBufferSize) : nullptr;
+        cache.faceIdReadback = (outputs & FaceIds) ? cache.resolvedFIdsBuffer->appendDownload(commands, cache.resolvedBufferSize) : nullptr;
         cache.pointReadback = (outputs & VisiblePoints) ? cache.PValidsBuffer->appendDownload(commands, cache.PValidsBufferSize) : nullptr;
         cache.faceReadback = checkFaces ? cache.fValidsBuffer->appendDownload(commands, cache.fValidsBufferSize) : nullptr;
         cache.submission->setCmds({ &commands });
@@ -355,6 +384,8 @@ namespace {
         if (resized) {
             cache.recordedOutputs = 0;
             cache.graphDepth->updateDescriptorSets();
+            if (cache.comResolveDepth)
+                cache.comResolveDepth->updateDescriptorSets();
             if (cache.comCheckSelectedV)
                 cache.comCheckSelectedV->updateDescriptorSets();
             if (cache.comCheckSelectedF)
@@ -422,6 +453,7 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     PBufferSize = static_cast<VkDeviceSize>(PSize_) * 3 * sizeof(float);
     fBufferSize = static_cast<VkDeviceSize>(fSize_) * 3 * sizeof(uint32_t);
     fIdsBufferSize = static_cast<VkDeviceSize>(w_) * h_ * sizeof(uint32_t);
+    resolvedBufferSize = static_cast<VkDeviceSize>(w_) * h_ * sizeof(float);
     PValidsBufferSize = PSize_ * sizeof(uint32_t);
     fValidsBufferSize = fSize_ * sizeof(uint32_t);
     selectedFaceIdsBufferSize = fValidsBufferSize;
@@ -451,6 +483,10 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     fncsBuffer->resize(fBufferSize);
     faceDBuffer.reset(new LYJ_VK::VKBufferCompute());
     faceDBuffer->resize(fBufferSize);
+    resolvedDepthsBuffer.reset(new LYJ_VK::VKBufferCompute());
+    resolvedDepthsBuffer->resize(resolvedBufferSize);
+    resolvedFIdsBuffer.reset(new LYJ_VK::VKBufferCompute());
+    resolvedFIdsBuffer->resize(resolvedBufferSize);
 
     PValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
     fValidsBuffer.reset(new LYJ_VK::VKBufferCompute());
@@ -463,7 +499,7 @@ void ProjectorCacheVK::init(unsigned int _PSize, unsigned int _fSize, int _w, in
     pointMaskBuffer->resize(sizeof(uint32_t));
     selectedIndBuffer = std::make_shared<VKBufferHostStorage>();
     selectedIndBuffer->getBufferUsageFlags() |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    fIdsImgBuffer.reset(new LYJ_VK::VKBufferColorImage(w_, h_, 1, 4, LYJ_VK::VKBufferImage::IMAGEVALUETYPE::UINT32));
+    fIdsImgBuffer.reset(new LYJ_VK::VKBufferColorSamplerImage(w_, h_, 1, 4, LYJ_VK::VKBufferImage::IMAGEVALUETYPE::UINT32));
     depthsImgBuffer.reset(new LYJ_VK::VKBufferDepthImage(w_, h_));
     built_ = false;
 }
@@ -479,6 +515,7 @@ void ProjectorCacheVK::release()
     destroyPtr(comTransV);
     destroyPtr(comTransN);
     destroyPtr(graphDepth);
+    destroyPtr(comResolveDepth);
     destroyPtr(comCheckV);
     destroyPtr(comCheckF);
     destroyPtr(comCheckSelectedV);
@@ -490,6 +527,8 @@ void ProjectorCacheVK::release()
     destroyPtr(uvPsBuffer);
     destroyPtr(fncsBuffer);
     destroyPtr(faceDBuffer);
+    destroyPtr(resolvedDepthsBuffer);
+    destroyPtr(resolvedFIdsBuffer);
     destroyPtr(PValidsBuffer);
     destroyPtr(fValidsBuffer);
     destroyPtr(selectedFaceIdsBuffer);
@@ -500,6 +539,7 @@ void ProjectorCacheVK::release()
     destroyPtr(depthsImgBuffer);
 
     fence_.reset();
+    resolvedBufferSize = 0;
     built_ = false;
 }
 
@@ -648,10 +688,9 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
         float* depthStage = nullptr;
         unsigned int* idStage = nullptr;
         if (cache.depthReadback)
-            depthStage = static_cast<float*>(cache.depthReadback->download(cache.depthsImgBuffer->getSize()));
+            depthStage = static_cast<float*>(cache.depthReadback->download(cache.resolvedBufferSize));
         if (cache.faceIdReadback)
-            idStage = static_cast<unsigned int*>(cache.faceIdReadback->download(cache.fIdsBufferSize));
-        const float maxD = cache.uboComCPU_.maxD;
+            idStage = static_cast<unsigned int*>(cache.faceIdReadback->download(cache.resolvedBufferSize));
         for (int k = 0; k < sampleCount; ++k)
         {
             const long long index = static_cast<long long>(samplePixels[k]);
@@ -663,25 +702,13 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
                 if (depthStage)
                 {
                     const float d = depthStage[i];
-                    if (d != FLT_MAX && d != 0.0f && d != 1.0f && std::isfinite(d))
-                        outDepth = d * maxD;
+                    if (d != FLT_MAX && d > 0.0f && std::isfinite(d))
+                        outDepth = d;
                 }
                 if (idStage)
                 {
-                    const unsigned int rawId = idStage[i];
-                    if (rawId != UINT_MAX && rawId != 0)
-                    {
-                        if (useFaceIds)
-                        {
-                            const uint32_t selectedId = rawId - 1;
-                            if (selectedId < cache.selectedFaceIds_.size())
-                                outId = cache.selectedFaceIds_[selectedId];
-                        }
-                        else
-                        {
-                            outId = rawId - 1;
-                        }
-                    }
+                    if (idStage[i] != UINT_MAX)
+                        outId = idStage[i];
                 }
             }
             sampleDepths[k] = outDepth;
@@ -710,7 +737,7 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
                         if (xx < 0 || xx >= static_cast<int>(w))
                             continue;
                         const float d = depthStage[static_cast<size_t>(yy) * w + static_cast<size_t>(xx)];
-                        if (!(d != FLT_MAX && d != 0.0f && d != 1.0f && std::isfinite(d)))
+                        if (!(d != FLT_MAX && d > 0.0f && std::isfinite(d)))
                         {
                             valid = false;
                             break;
@@ -729,9 +756,9 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
     {
         LYJ_PROFILE_SCOPE("download memcpy");
         if (cache.depthReadback)
-            cache.depthReadback->download(cache.depthsImgBuffer->getSize(), cache.depths_.data());
+            cache.depthReadback->download(cache.resolvedBufferSize, cache.depths_.data());
         if (cache.faceIdReadback)
-            cache.faceIdReadback->download(cache.fIdsBufferSize, cache.fIds_.data());
+            cache.faceIdReadback->download(cache.resolvedBufferSize, cache.fIds_.data());
         if (cache.pointReadback)
             cache.pointReadback->download(cache.PValidsBufferSize, cache.PValids_.data());
         if (cache.faceReadback)
@@ -742,23 +769,11 @@ void ProjectorVK::project(ProjectorCacheVK& cache, float* Tcw, float* depths, un
     auto copyOutputs = [&](uint64_t s, uint64_t e) {
         for (uint64_t i = s; i < e && i < pixelCount; ++i) {
             if (depths) {
-                if (cache.depths_[i] == FLT_MAX || cache.depths_[i] == 0 || cache.depths_[i] == 1)
-                    depths[i] = FLT_MAX;
-                else
-                    depths[i] = cache.depths_[i] * cache.uboComCPU_.maxD;
+                const float d = cache.depths_[i];
+                depths[i] = (d != FLT_MAX && d > 0.0f && std::isfinite(d)) ? d : FLT_MAX;
             }
             if (fIds) {
-                if (cache.fIds_[i] == UINT_MAX || cache.fIds_[i] == 0)
-                    fIds[i] = UINT_MAX;
-                else if (useFaceIds) {
-                    const uint32_t selectedId = cache.fIds_[i] - 1;
-                    if (selectedId < cache.selectedFaceIds_.size())
-                        fIds[i] = cache.selectedFaceIds_[selectedId];
-                    else
-                        fIds[i] = UINT_MAX;
-                }
-                else
-                    fIds[i] = cache.fIds_[i] - 1;
+                fIds[i] = cache.fIds_[i];
             }
         }
         const uint64_t ps = std::min<uint64_t>(s, cache.uboComCPU_.vSize);

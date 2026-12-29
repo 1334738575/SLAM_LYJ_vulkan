@@ -69,18 +69,19 @@ void main()
         if (!selectedPoint(p0) || !selectedPoint(p1) || !selectedPoint(p2))
             discard;
     }
-    if (fncs[fid * 3 + 2] >= ubo.csTh)
-        discard;
 
-    float depth = gl_FragCoord.z * ubo.maxD;
+    // Vulkan samples pixel (u, v) at framebuffer coordinate (u + 0.5, v + 0.5);
+    // subtract the half pixel to recover the image coordinate used by CUDA.
+    vec2 pixel = gl_FragCoord.xy - 0.5;
+    float xd = (pixel.x - ubo.cx) / ubo.fx;
+    float yd = (pixel.y - ubo.cy) / ubo.fy;
+    vec3 ray;
     if (ubo.cameraModel != 0u)
     {
         // Fisheye: the projected triangles are nonlinear, so the interpolated
         // depth is inaccurate at large angles.  Do what the CUDA projector does:
         // unproject this pixel into a camera ray (Newton) and intersect the
         // face plane: depth = faceD / dot(n_cam, ray).
-        float xd = (gl_FragCoord.x - ubo.cx) / ubo.fx;
-        float yd = (gl_FragCoord.y - ubo.cy) / ubo.fy;
         float r = sqrt(xd * xd + yd * yd);
         float th = min(r, 1.57079632679);
         for (int i = 0; i < 8; ++i)
@@ -97,12 +98,18 @@ void main()
             th = clamp(th - value / derivative, 0.0, 1.57079632679);
         }
         float scale = r > 1e-12 ? tan(th) / r : 1.0;
-        vec3 ray = vec3(xd * scale, yd * scale, 1.0);
-        float den = fncs[fid * 3 + 0] * ray.x + fncs[fid * 3 + 1] * ray.y + fncs[fid * 3 + 2];
-        if (den == 0.0)
-            discard;
-        depth = faceD[fid] / den;
+        ray = vec3(xd * scale, yd * scale, 1.0);
     }
+    else
+    {
+        // Pinhole: intersect the same camera ray with the face plane so the
+        // result is independent of the rasterizer's depth interpolation.
+        ray = vec3(xd, yd, 1.0);
+    }
+    float den = fncs[fid * 3 + 0] * ray.x + fncs[fid * 3 + 1] * ray.y + fncs[fid * 3 + 2];
+    if (den == 0.0)
+        discard;
+    float depth = faceD[fid] / den;
     if (!(depth > ubo.minD) || depth >= ubo.maxD)
         discard;
     gl_FragDepth = clamp(depth / ubo.maxD, 0.0, 1.0);

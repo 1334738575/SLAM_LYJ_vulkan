@@ -592,6 +592,8 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 	m_type = _type;
 	if (m_type == BUFFERTYPE::COLOR)
 		m_imageUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	else if (m_type == BUFFERTYPE::COLOR_SAMPLER)
+		m_imageUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	else if (m_type == BUFFERTYPE::SAMPLER)
 		m_imageUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	else if (m_type == BUFFERTYPE::DEPTH)
@@ -629,7 +631,7 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 	VK_CHECK_RESULT(vkAllocateMemory(m_device, &allocInfo, nullptr, &m_memory));
 	VK_CHECK_RESULT(vkBindImageMemory(m_device, m_image, m_memory, 0));
 
-	if (m_type == BUFFERTYPE::COLOR || m_type == BUFFERTYPE::SAMPLER)
+	if (m_type == BUFFERTYPE::COLOR || m_type == BUFFERTYPE::COLOR_SAMPLER || m_type == BUFFERTYPE::SAMPLER)
 		m_subResourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	else if (m_type == BUFFERTYPE::DEPTH)
 		m_subResourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -640,14 +642,17 @@ void VKBufferImage::create(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step
 
 	m_imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL; // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-	if (m_type == BUFFERTYPE::COLOR || m_type == BUFFERTYPE::SAMPLER || m_type == BUFFERTYPE::DEPTH)
+	if (m_type == BUFFERTYPE::COLOR || m_type == BUFFERTYPE::COLOR_SAMPLER || m_type == BUFFERTYPE::SAMPLER || m_type == BUFFERTYPE::DEPTH)
 	{
+		const bool integerFormat = _imageValueType == IMAGEVALUETYPE::UINT32 ||
+			_imageValueType == IMAGEVALUETYPE::INT32;
+		const bool nearest = m_type == BUFFERTYPE::DEPTH || integerFormat;
 		VkSamplerCreateInfo samplerCreateInfo{};
 		samplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 		samplerCreateInfo.maxAnisotropy = 1.f;
-		samplerCreateInfo.magFilter = m_type == BUFFERTYPE::DEPTH ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+		samplerCreateInfo.magFilter = nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
 		samplerCreateInfo.minFilter = samplerCreateInfo.magFilter;
-		samplerCreateInfo.mipmapMode = m_type == BUFFERTYPE::DEPTH ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR;
+		samplerCreateInfo.mipmapMode = nearest ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR;
 		samplerCreateInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 		samplerCreateInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 		samplerCreateInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -702,6 +707,14 @@ VKBufferColorImage::VKBufferColorImage(VkImage _image, VkImageView _imageView, u
 {
 }
 VKBufferColorImage::~VKBufferColorImage()
+{
+}
+
+VKBufferColorSamplerImage::VKBufferColorSamplerImage(uint32_t _w, uint32_t _h, uint32_t _c, uint32_t _step, IMAGEVALUETYPE _imageValueType)
+	: VKBufferImage(_w, _h, _c, _step, _imageValueType, BUFFERTYPE::COLOR_SAMPLER)
+{
+}
+VKBufferColorSamplerImage::~VKBufferColorSamplerImage()
 {
 }
 

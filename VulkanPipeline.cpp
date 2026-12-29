@@ -72,6 +72,11 @@ VkResult VKPipelineAbr::createVKDescriptorPool()
 			descriptorTypeCounts[cnt].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			descriptorTypeCounts[cnt].descriptorCount = m_cnt;
 		}
+		else if (bfType == VKBufferAbr::BUFFERTYPE::COLOR_SAMPLER)
+		{
+			descriptorTypeCounts[cnt].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			descriptorTypeCounts[cnt].descriptorCount = m_cnt;
+		}
 		else if (bfType == VKBufferAbr::BUFFERTYPE::DEPTH)
 		{
 			descriptorTypeCounts[cnt].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -121,6 +126,11 @@ VkResult VKPipelineAbr::createVKDescriptorSetLayout()
 		{
 			m_layoutBindings[0][cnt].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			m_layoutBindings[0][cnt].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		}
+		else if (bfType == VKBufferAbr::BUFFERTYPE::COLOR_SAMPLER)
+		{
+			m_layoutBindings[0][cnt].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			m_layoutBindings[0][cnt].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 		}
 		else if (bfType == VKBufferAbr::BUFFERTYPE::DEPTH)
 		{

@@ -285,7 +285,7 @@ int main()
     projector.release();
     LYJ_VK::GetLYJVKInstance()->clean();
 
-    if (noCull.validDepthPixels <= 0 || normalCull.validDepthPixels <= 0)
+    if (noCull.validDepthPixels <= 0)
         return 2;
-    return normalCull.maxDepth > noCull.maxDepth + 0.5f ? 0 : 3;
+    return normalCull.validDepthPixels == 0 && normalCull.visibleFaces == 0 ? 0 : 3;
 }

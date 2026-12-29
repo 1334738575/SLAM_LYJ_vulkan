@@ -101,6 +101,8 @@ public:
     std::shared_ptr<LYJ_VK::VKBufferHostStorage> selectedIndBuffer;
     std::shared_ptr<LYJ_VK::VKBufferImage> fIdsImgBuffer;
     std::shared_ptr<LYJ_VK::VKBufferImage> depthsImgBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferCompute> resolvedDepthsBuffer;
+    std::shared_ptr<LYJ_VK::VKBufferCompute> resolvedFIdsBuffer;
 
 
     static constexpr uint32_t kernel_ = 128;
@@ -110,6 +112,7 @@ public:
     VkQueue queue = VK_NULL_HANDLE;
     VkQueue graphicQueue = VK_NULL_HANDLE;
     VkDeviceSize fIdsBufferSize;
+    VkDeviceSize resolvedBufferSize = 0;
     VkDeviceSize PValidsBufferSize;
     VkDeviceSize fValidsBufferSize;
     VkDeviceSize selectedFaceIdsBufferSize;
@@ -135,6 +138,7 @@ public:
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransN;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comTransD;
     std::shared_ptr<LYJ_VK::VKPipelineGraphics> graphDepth;
+    std::shared_ptr<LYJ_VK::VKPipelineCompute> comResolveDepth;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckV;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckF;
     std::shared_ptr<LYJ_VK::VKPipelineCompute> comCheckSelectedV;
